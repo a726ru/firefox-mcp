@@ -10,7 +10,8 @@
   "scripts": {
     "start": "node server/index.js",
     "test": "node test/e2e.test.js",
-    "package-ext": "bash scripts/package-extension.sh"
+    "package-ext": "bash scripts/package-extension.sh",
+    "sign-ext": "bash scripts/sign-extension.sh"
   },
   "keywords": [
     "mcp",
