@@ -54,6 +54,7 @@ test("MCP server + WebSocket bridge end-to-end", async (t) => {
     "list_windows",
     "navigate",
     "open_tab",
+    "play_tour",
     "press_key",
     "reload",
     "resize_window",

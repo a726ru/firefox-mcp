@@ -746,6 +746,93 @@ server.tool(
   }
 );
 
+server.tool(
+  "play_tour",
+  "Pre-synthesize all voiceover steps first, then play a seamless guided presentation (scroll + cursor highlight + subtitles + voice) with zero pauses between steps.",
+  {
+    steps: z
+      .array(
+        z.object({
+          selector: z.string().optional().describe("Optional CSS selector to scroll to and highlight"),
+          label: z.string().optional().describe("Optional label above highlight box"),
+          text: z.string().min(1).describe("Narration text for this step"),
+        })
+      )
+      .min(1)
+      .max(20)
+      .describe("Ordered list of presentation steps"),
+    voice: z
+      .enum(["xenia", "baya", "kseniya", "aidar", "eugene"])
+      .optional()
+      .default("xenia")
+      .describe("Silero Russian speaker voice"),
+    tabId: z.number().int().optional().describe("Optional tabId; defaults to the active tab"),
+  },
+  async ({ steps, voice, tabId }) => {
+    const tmpFiles = [];
+    const showCap = async (captionText) => {
+      if (!bridge.isConnected()) return;
+      await bridge.request("show_caption", { text: captionText, tabId }, 5000).catch(() => {});
+    };
+
+    try {
+      // Phase 1: pre-synthesize all audio clips first so playback has zero pauses
+      for (let i = 0; i < steps.length; i++) {
+        const tmpFile = path.join(
+          os.tmpdir(),
+          `firefox-mcp-tour-${Date.now()}-${i}-${Math.random().toString(36).slice(2)}.wav`
+        );
+        tmpFiles.push(tmpFile);
+        await sileroWorker.synthesize(tmpFile, steps[i].text, voice);
+      }
+
+      // Phase 2: execute each step back-to-back seamlessly
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
+        const audioFile = tmpFiles[i];
+
+        const playPromise = (async () => {
+          await showCap(step.text);
+          try {
+            await execFileAsync("mpv", ["--no-video", "--really-quiet", audioFile], { timeout: 60000 });
+          } catch {
+            await execFileAsync("aplay", ["-q", audioFile], { timeout: 60000 });
+          }
+        })();
+
+        const highlightPromise = step.selector && bridge.isConnected()
+          ? bridge
+              .request(
+                "highlight_element",
+                { selector: step.selector, label: step.label, durationMs: 6500, tabId },
+                15000
+              )
+              .catch(() => {})
+          : Promise.resolve();
+
+        await Promise.all([playPromise, highlightPromise]);
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ played: true, steps: steps.length, voice }, null, 2),
+          },
+        ],
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Error (play_tour): ${err instanceof Error ? err.message : String(err)}` }],
+      };
+    } finally {
+      await showCap("");
+      await Promise.all(tmpFiles.map((f) => fs.unlink(f).catch(() => {})));
+    }
+  }
+);
+
 async function main() {
   await bridge.start();
   const transport = new StdioServerTransport();
