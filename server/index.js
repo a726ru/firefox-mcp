@@ -1,8 +1,10 @@
 #!/usr/bin/env node
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -13,6 +15,99 @@ import { ExtensionBridge } from "./bridge.js";
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
+
+/**
+ * Persistent Silero TTS worker so PyTorch + model stay warm in memory (zero cold-start delay).
+ */
+class SileroWorker {
+  constructor() {
+    this.proc = null;
+    this.ready = false;
+    this.readyPromise = null;
+    this.pending = new Map();
+  }
+
+  ensureStarted() {
+    if (this.proc && !this.proc.killed) {
+      return this.readyPromise;
+    }
+    const pythonBin = process.env.FIREFOX_MCP_TTS_PYTHON || "/home/pc/translator-venv/bin/python";
+    const sileroScript = path.join(ROOT_DIR, "scripts", "silero_speak.py");
+
+    this.ready = false;
+    this.proc = spawn(pythonBin, [sileroScript, "--worker"], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let resolveReady;
+    let rejectReady;
+    this.readyPromise = new Promise((res, rej) => {
+      resolveReady = res;
+      rejectReady = rej;
+    });
+
+    const rl = readline.createInterface({ input: this.proc.stdout });
+    rl.on("line", (line) => {
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (msg.ready) {
+        this.ready = true;
+        resolveReady();
+        return;
+      }
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject, timer } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        clearTimeout(timer);
+        if (msg.ok) resolve();
+        else reject(new Error(msg.error || "Silero synthesis failed"));
+      }
+    });
+
+    this.proc.on("exit", () => {
+      if (!this.ready) rejectReady(new Error("Silero worker exited before ready"));
+      for (const { reject, timer } of this.pending.values()) {
+        clearTimeout(timer);
+        reject(new Error("Silero worker exited"));
+      }
+      this.pending.clear();
+      this.proc = null;
+      this.ready = false;
+    });
+
+    this.proc.on("error", (err) => {
+      if (!this.ready) rejectReady(err);
+    });
+
+    return this.readyPromise;
+  }
+
+  async synthesize(outPath, text, speaker = "xenia", timeoutMs = 25000) {
+    await this.ensureStarted();
+    const id = randomUUID();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error("Silero synthesis timed out"));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.proc.stdin.write(JSON.stringify({ id, out: outPath, text, speaker }) + "\n");
+    });
+  }
+
+  close() {
+    if (this.proc && !this.proc.killed) {
+      this.proc.kill("SIGTERM");
+      this.proc = null;
+    }
+  }
+}
+
+const sileroWorker = new SileroWorker();
 
 function parsePort(argv) {
   const portFlagIdx = argv.indexOf("--port");
@@ -620,14 +715,12 @@ server.tool(
     };
 
     const tmpFile = path.join(os.tmpdir(), `firefox-mcp-tts-${Date.now()}-${Math.random().toString(36).slice(2)}.wav`);
-    const pythonBin = process.env.FIREFOX_MCP_TTS_PYTHON || "/home/pc/translator-venv/bin/python";
-    const sileroScript = path.join(ROOT_DIR, "scripts", "silero_speak.py");
 
     try {
-      await showCap(text);
       let engine = "silero";
       try {
-        await execFileAsync(pythonBin, [sileroScript, tmpFile, text, voice], { timeout: 30000 });
+        await sileroWorker.synthesize(tmpFile, text, voice);
+        await showCap(text);
         try {
           await execFileAsync("mpv", ["--no-video", "--really-quiet", tmpFile], { timeout: 60000 });
         } catch {
@@ -635,6 +728,7 @@ server.tool(
         }
       } catch {
         engine = "spd-say";
+        await showCap(text);
         await execFileAsync("spd-say", ["-w", "-l", "ru", text], { timeout: 60000 });
       }
       return {
@@ -656,10 +750,13 @@ async function main() {
   await bridge.start();
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  // Warm up Silero TTS worker in the background so first speak() has minimal delay
+  sileroWorker.ensureStarted().catch(() => {});
   console.error("[firefox-mcp] MCP stdio server ready");
 }
 
 async function shutdown() {
+  sileroWorker.close();
   await bridge.close();
   process.exit(0);
 }
