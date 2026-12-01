@@ -12,18 +12,20 @@
 * Локальный сервер `server/index.js` автоматически запускается вашим ИИ-клиентом при старте сессии.
 * При желании управлять браузером на другом ПК используйте обратный SSH-туннель (`ssh -N -R 8765:127.0.0.1:8765 user@other-pc`).
 
-## Возможности (38 MCP-инструментов)
+## Возможности (45 MCP-инструментов)
 
 ### Вкладки, окна и навигация
 * `list_tabs`, `switch_tab`, `open_tab`, `close_tab`
 * `list_windows`, `resize_window` (`normal`, `minimized`, `maximized`, `fullscreen`)
 * `navigate`, `go_back`, `go_forward`, `reload` (с опцией `bypassCache`)
 
-### Чтение DOM и поиск элементов
-* `get_page_content` — текст, метаданные и интерактивные элементы с CSS-селекторами
+### Чтение DOM, Ref-снапшоты и пакетные сценарии
+* `get_page_snapshot` — компактный Accessibility/Ref-снимок видимых заголовков и интерактивных элементов (`[e12] button "Отправить"`) с пагинацией (`offset`, `limit`); короткие ссылки `e12` / `@e12` работают напрямую в `click_element`, `fill_input`, `hover_element`, `select_option`, `highlight_element`
+* `get_page_content` — текст или чистый Markdown (`format: "markdown"`), метаданные и интерактивные элементы
 * `get_page_html` — `outerHTML` / `innerHTML` документа или конкретного элемента
 * `find_elements` — поиск по CSS-селектору, тексту и/или ARIA-роли с координатами (`rect`)
 * `wait_for_selector` — ожидание состояния элемента (`visible`, `hidden`, `attached`)
+* `browser_scenario` — пакетное выполнение цепочки шагов (`navigate`, `click`, `fill`, `select`, `press_key`, `scroll`, `wait`, `extract_markdown`, `extract_js`) за один вызов, включая фоновый режим (`background: true`)
 
 ### Взаимодействие со страницей
 * `click_element`, `click_at` (включая `left`/`middle`/`right` и двойной клик)
@@ -33,19 +35,25 @@
 * `upload_file` — загрузка локального файла с диска в `<input type="file">`
 * `execute_js` — выполнение JS в контексте страницы (отключается в меню расширения)
 
-### Поведенческий режим и визуализация
+### Поведенческий режим, визуализация и озвучка
 * `set_human_mode` — включение/выключение «человеческого» поведения (`enabled`) и подсветки курсора (`showCursor`):
   * движение курсора по кубической кривой Безье со случайным смещением точки клика;
   * посимвольный ввод текста с неравномерными паузами;
   * плавная прокрутка (`behavior: "smooth"`);
-  * опциональный визуальный курсор и ripple-анимация клика на странице.
+  * визуальный курсор и ripple-анимация клика.
+* `highlight_element` — «указка учителя»: прокрутка к элементу, светящаяся рамка с подписью и обводка курсором по периметру
+* `speak` — озвучка текста через локальный нейросетевой Silero TTS (с экранными субтитрами `showCaption`)
+* `play_tour` — предгенерация всех аудиодорожек и плавный голосовой тур по элементам страницы без пауз
 
-### Скриншоты и отладка
+### Скриншоты, сеть и анализ JS
 * `take_screenshot` — PNG-скриншот видимой области, всей страницы (`fullPage: true`) или элемента (`selector`)
 * `get_console_logs` — чтение логов консоли и необработанных ошибок страницы
-* `get_network_requests` — просмотр недавних сетевых запросов (с фильтрацией по `tabId` и `urlFilter`)
+* `get_network_requests` — сетевые запросы с фильтрами (`tabId`, `urlFilter`, `typeFilter`), заголовками (`includeHeaders`), телами запросов и XHR/fetch-ответов (`includeBodies`) и экспортом в файл (`saveToFile`)
+* `list_scripts`, `search_scripts` — список загруженных `<script>` на странице и поиск по их коду
 
-### Cookies, Web Storage, история, закладки и загрузки
+### Приватность, поиск, Cookies, Storage, история и загрузки
+* Встроенное маскирование секретов (`maskSecrets`: пароли/OTP и паттерны `sk-…`, `Bearer …`, `JWT`) и чёрный список доменов (`blockedDomains` — банки, почта, Госуслуги)
+* `search_browser` — единый поиск сразу по открытым вкладкам (включая текст страниц), истории и закладкам
 * `get_cookies`, `set_cookie`, `delete_cookie`
 * `get_storage`, `set_storage`, `delete_storage` (`localStorage` / `sessionStorage`)
 * `get_history`, `get_bookmarks`
