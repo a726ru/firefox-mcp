@@ -1,0 +1,39 @@
+{
+  "manifest_version": 2,
+  "name": "Firefox MCP Bridge",
+  "version": "1.1.0",
+  "description": "Connects Firefox to any AI client via a local Model Context Protocol (MCP) server.",
+  "icons": {
+    "48": "icon.svg",
+    "96": "icon.svg"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "firefox-mcp@local.dev",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "tabs",
+    "activeTab",
+    "storage",
+    "cookies",
+    "webRequest",
+    "history",
+    "bookmarks",
+    "downloads",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "browser_action": {
+    "default_popup": "popup.html",
+    "default_title": "Firefox MCP Bridge",
+    "default_icon": {
+      "48": "icon.svg",
+      "96": "icon.svg"
+    }
+  }
+}

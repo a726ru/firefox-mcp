@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <title>Firefox MCP Bridge</title>
+  <style>
+    body {
+      width: 320px;
+      margin: 0;
+      padding: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      background: #0f172a;
+      color: #e2e8f0;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .title {
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .status {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #1e293b;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #ef4444;
+    }
+    .dot.connected {
+      background: #22c55e;
+    }
+    .card {
+      background: #1e293b;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .row:last-child {
+      margin-bottom: 0;
+    }
+    input[type="number"] {
+      width: 84px;
+      padding: 4px 6px;
+      border-radius: 4px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #e2e8f0;
+    }
+    button {
+      padding: 5px 10px;
+      border: none;
+      border-radius: 5px;
+      background: #7c3aed;
+      color: #fff;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    button:hover {
+      background: #6d28d9;
+    }
+    label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .logs {
+      max-height: 150px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: #94a3b8;
+    }
+    .log-item {
+      padding: 3px 0;
+      border-bottom: 1px solid #334155;
+    }
+    .log-ok { color: #4ade80; }
+    .log-err { color: #f87171; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">Firefox MCP Bridge</div>
+    <div class="status">
+      <span id="dot" class="dot"></span>
+      <span id="statusText">Отключено</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <span>WS-порт:</span>
+      <div style="display:flex; gap:6px;">
+        <input id="portInput" type="number" min="1" max="65535" value="8765" />
+        <button id="savePortBtn">Подключить</button>
+      </div>
+    </div>
+    <div class="row">
+      <label>
+        <input id="allowInteraction" type="checkbox" checked />
+        Разрешить управление страницей (клик/ввод/скролл)
+      </label>
+    </div>
+    <div class="row">
+      <label>
+        <input id="allowJs" type="checkbox" checked />
+        Разрешить выполнение JS (execute_js)
+      </label>
+    </div>
+    <div class="row">
+      <label>
+        <input id="humanMode" type="checkbox" />
+        Поведение человека (кривые, печать, паузы)
+      </label>
+    </div>
+    <div class="row">
+      <label>
+        <input id="showCursor" type="checkbox" checked />
+        Показывать подсветку курсора и кликов
+      </label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:600; margin-bottom:6px; font-size:12px;">Журнал действий MCP</div>
+    <div id="logs" class="logs">Пока нет активности.</div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

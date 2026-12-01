@@ -1,0 +1,31 @@
+{
+  "name": "firefox-mcp",
+  "version": "1.0.0",
+  "description": "MCP server and Firefox extension bridge allowing any AI client to read and control Firefox tabs.",
+  "type": "module",
+  "main": "server/index.js",
+  "bin": {
+    "firefox-mcp": "server/index.js"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node test/e2e.test.js",
+    "package-ext": "bash scripts/package-extension.sh"
+  },
+  "keywords": [
+    "mcp",
+    "firefox",
+    "webextension",
+    "browser-automation",
+    "ai"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "ws": "^8.18.0",
+    "zod": "^3.24.0"
+  }
+}

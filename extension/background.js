@@ -1,0 +1,1558 @@
+const DEFAULT_SETTINGS = {
+  port: 8765,
+  allowInteraction: true,
+  allowJs: true,
+  humanMode: false,
+  showCursor: true,
+};
+
+let settings = { ...DEFAULT_SETTINGS };
+let socket = null;
+let reconnectTimer = null;
+let pingTimer = null;
+const actionLogs = [];
+
+// Network request ring buffer
+const MAX_NETWORK_LOGS = 300;
+const networkLogs = [];
+const pendingRequests = new Map();
+
+function recordNetworkEntry(entry) {
+  networkLogs.push(entry);
+  if (networkLogs.length > MAX_NETWORK_LOGS) {
+    networkLogs.shift();
+  }
+}
+
+if (browser.webRequest) {
+  browser.webRequest.onBeforeRequest.addListener(
+    (details) => {
+      pendingRequests.set(details.requestId, {
+        requestId: details.requestId,
+        tabId: details.tabId,
+        url: details.url,
+        method: details.method,
+        type: details.type,
+        startTime: details.timeStamp,
+        timestamp: new Date().toISOString(),
+      });
+    },
+    { urls: ["<all_urls>"] }
+  );
+
+  browser.webRequest.onCompleted.addListener(
+    (details) => {
+      const pending = pendingRequests.get(details.requestId);
+      pendingRequests.delete(details.requestId);
+      recordNetworkEntry({
+        tabId: details.tabId,
+        url: details.url,
+        method: details.method,
+        type: details.type,
+        statusCode: details.statusCode,
+        fromCache: details.fromCache,
+        timestamp: pending ? pending.timestamp : new Date().toISOString(),
+        durationMs: pending ? Math.round(details.timeStamp - pending.startTime) : undefined,
+      });
+    },
+    { urls: ["<all_urls>"] }
+  );
+
+  browser.webRequest.onErrorOccurred.addListener(
+    (details) => {
+      const pending = pendingRequests.get(details.requestId);
+      pendingRequests.delete(details.requestId);
+      recordNetworkEntry({
+        tabId: details.tabId,
+        url: details.url,
+        method: details.method,
+        type: details.type,
+        error: details.error,
+        timestamp: pending ? pending.timestamp : new Date().toISOString(),
+        durationMs: pending ? Math.round(details.timeStamp - pending.startTime) : undefined,
+      });
+    },
+    { urls: ["<all_urls>"] }
+  );
+}
+
+function addLog(action, status, detail = "") {
+  actionLogs.unshift({
+    time: new Date().toLocaleTimeString(),
+    action,
+    status,
+    detail,
+  });
+  if (actionLogs.length > 30) {
+    actionLogs.length = 30;
+  }
+}
+
+function updateBadge(connected) {
+  browser.browserAction.setBadgeText({ text: connected ? "ON" : "OFF" });
+  browser.browserAction.setBadgeBackgroundColor({
+    color: connected ? "#16a34a" : "#64748b",
+  });
+}
+
+async function loadSettings() {
+  const stored = await browser.storage.local.get(DEFAULT_SETTINGS);
+  settings = { ...DEFAULT_SETTINGS, ...stored };
+}
+
+function clearTimers() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (pingTimer) {
+    clearInterval(pingTimer);
+    pingTimer = null;
+  }
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, 2500);
+}
+
+function connect() {
+  clearTimers();
+  if (socket) {
+    try {
+      socket.onclose = null;
+      socket.close();
+    } catch {
+      // ignore
+    }
+    socket = null;
+  }
+
+  const url = `ws://127.0.0.1:${settings.port}`;
+  try {
+    socket = new WebSocket(url);
+  } catch {
+    updateBadge(false);
+    scheduleReconnect();
+    return;
+  }
+
+  socket.onopen = () => {
+    updateBadge(true);
+    addLog("connect", "ok", url);
+    pingTimer = setInterval(() => {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "ping" }));
+      }
+    }, 20000);
+  };
+
+  socket.onmessage = async (event) => {
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+
+    if (msg.type === "pong" || !msg.id || !msg.action) {
+      return;
+    }
+
+    try {
+      const result = await handleAction(msg.action, msg.params || {});
+      addLog(msg.action, "ok");
+      socket.send(JSON.stringify({ id: msg.id, ok: true, result }));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      addLog(msg.action, "error", message);
+      socket.send(JSON.stringify({ id: msg.id, ok: false, error: message }));
+    }
+  };
+
+  socket.onclose = () => {
+    updateBadge(false);
+    clearTimers();
+    scheduleReconnect();
+  };
+
+  socket.onerror = () => {
+    updateBadge(false);
+  };
+}
+
+function requireInteraction() {
+  if (!settings.allowInteraction) {
+    throw new Error("Page interaction is disabled in Firefox MCP Bridge popup settings");
+  }
+}
+
+async function resolveTab(tabId) {
+  if (typeof tabId === "number") {
+    return await browser.tabs.get(tabId);
+  }
+  const tabs = await browser.tabs.query({ active: true, currentWindow: true });
+  if (!tabs.length) {
+    throw new Error("No active tab found");
+  }
+  return tabs[0];
+}
+
+function waitForTabComplete(tabId, timeoutMs = 25000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      browser.tabs.onUpdated.removeListener(onUpdated);
+      clearTimeout(timer);
+      resolve();
+    };
+
+    const onUpdated = (updatedId, info) => {
+      if (updatedId === tabId && info.status === "complete") {
+        finish();
+      }
+    };
+
+    const timer = setTimeout(finish, timeoutMs);
+    browser.tabs.onUpdated.addListener(onUpdated);
+  });
+}
+
+async function runInTab(tabId, fn, args = []) {
+  const serializedArgs = JSON.stringify(args);
+  const code = `(${fn.toString()})(...${serializedArgs})`;
+  const results = await browser.tabs.executeScript(tabId, { code });
+  return results ? results[0] : null;
+}
+
+/**
+ * Shared in-page helper code injected into runInTab calls that need CSS selectors or visibility checks.
+ */
+function pageDomHelpers() {
+  function getCssSelector(el) {
+    if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id)) {
+      return `#${CSS.escape(el.id)}`;
+    }
+    const testId = el.getAttribute("data-testid");
+    if (testId) {
+      return `[data-testid="${CSS.escape(testId)}"]`;
+    }
+    const name = el.getAttribute("name");
+    if (name && document.querySelectorAll(`[name="${CSS.escape(name)}"]`).length === 1) {
+      return `${el.tagName.toLowerCase()}[name="${CSS.escape(name)}"]`;
+    }
+    const parts = [];
+    let current = el;
+    while (current && current.nodeType === Node.ELEMENT_NODE && current !== document.body) {
+      let selector = current.tagName.toLowerCase();
+      const parent = current.parentElement;
+      if (parent) {
+        const siblings = Array.from(parent.children).filter(
+          (c) => c.tagName === current.tagName
+        );
+        if (siblings.length > 1) {
+          selector += `:nth-of-type(${siblings.indexOf(current) + 1})`;
+        }
+      }
+      parts.unshift(selector);
+      if (current.id && /^[A-Za-z_][\w-]*$/.test(current.id)) {
+        parts[0] = `#${CSS.escape(current.id)}`;
+        break;
+      }
+      current = parent;
+    }
+    return parts.join(" > ");
+  }
+
+  function isVisible(el) {
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      style.visibility !== "hidden" &&
+      style.display !== "none"
+    );
+  }
+
+  return { getCssSelector, isVisible };
+}
+
+/**
+ * Shared in-page helper for human-like mouse trajectories, delays, and typing cadence.
+ */
+function humanDomHelpers() {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const rand = (min, max) => min + Math.random() * (max - min);
+
+  function getOverlayCursor(show) {
+    if (!show || !document.body) return null;
+    let el = document.getElementById("__firefox_mcp_cursor");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "__firefox_mcp_cursor";
+      el.style.cssText = [
+        "position:fixed",
+        "left:0",
+        "top:0",
+        "width:16px",
+        "height:16px",
+        "border-radius:50%",
+        "background:rgba(124,58,237,0.85)",
+        "border:2px solid #ffffff",
+        "box-shadow:0 0 12px rgba(124,58,237,0.85)",
+        "pointer-events:none",
+        "z-index:2147483647",
+        "transform:translate(-50%,-50%) scale(1)",
+        "transition:opacity 0.25s ease,transform 0.1s ease",
+        "opacity:0",
+      ].join(";");
+      document.body.appendChild(el);
+    }
+    clearTimeout(window.__firefoxMcpCursorHideTimer);
+    el.style.opacity = "1";
+    return el;
+  }
+
+  function scheduleFade(cursorEl) {
+    if (!cursorEl) return;
+    clearTimeout(window.__firefoxMcpCursorHideTimer);
+    window.__firefoxMcpCursorHideTimer = setTimeout(() => {
+      cursorEl.style.opacity = "0";
+    }, 1800);
+  }
+
+  function spawnClickRipple(x, y) {
+    if (!document.body) return;
+    const ring = document.createElement("div");
+    ring.style.cssText = [
+      "position:fixed",
+      `left:${x}px`,
+      `top:${y}px`,
+      "width:12px",
+      "height:12px",
+      "border-radius:50%",
+      "border:2px solid rgba(124,58,237,0.95)",
+      "pointer-events:none",
+      "z-index:2147483647",
+      "transform:translate(-50%,-50%) scale(1)",
+      "opacity:0.95",
+      "transition:transform 0.35s ease-out,opacity 0.35s ease-out",
+    ].join(";");
+    document.body.appendChild(ring);
+    requestAnimationFrame(() => {
+      ring.style.transform = "translate(-50%,-50%) scale(3)";
+      ring.style.opacity = "0";
+    });
+    setTimeout(() => ring.remove(), 380);
+  }
+
+  function pickPointInRect(rect) {
+    const padX = Math.max(2, rect.width * 0.2);
+    const padY = Math.max(2, rect.height * 0.2);
+    const x = rect.left + rand(padX, Math.max(padX + 1, rect.width - padX));
+    const y = rect.top + rand(padY, Math.max(padY + 1, rect.height - padY));
+    return { x: Math.round(x), y: Math.round(y) };
+  }
+
+  async function bezierMove(targetX, targetY, showCursor = true) {
+    const cur = window.__firefoxMcpCursor || {
+      x: Math.round(window.innerWidth * rand(0.3, 0.7)),
+      y: Math.round(window.innerHeight * rand(0.3, 0.7)),
+    };
+    const x0 = cur.x;
+    const y0 = cur.y;
+    const dx = targetX - x0;
+    const dy = targetY - y0;
+    const dist = Math.hypot(dx, dy);
+    const steps = Math.min(20, Math.max(6, Math.round(dist / 35)));
+
+    const cp1x = x0 + dx * rand(0.2, 0.45) + rand(-40, 40);
+    const cp1y = y0 + dy * rand(0.2, 0.45) + rand(-40, 40);
+    const cp2x = x0 + dx * rand(0.55, 0.85) + rand(-25, 25);
+    const cp2y = y0 + dy * rand(0.55, 0.85) + rand(-25, 25);
+
+    const overlay = getOverlayCursor(showCursor);
+
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const u = 1 - t;
+      const x = Math.round(u * u * u * x0 + 3 * u * u * t * cp1x + 3 * u * t * t * cp2x + t * t * t * targetX);
+      const y = Math.round(u * u * u * y0 + 3 * u * u * t * cp1y + 3 * u * t * t * cp2y + t * t * t * targetY);
+      if (overlay) {
+        overlay.style.left = `${x}px`;
+        overlay.style.top = `${y}px`;
+      }
+      const el = document.elementFromPoint(x, y) || document.body;
+      const opts = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
+      el.dispatchEvent(new PointerEvent("pointermove", opts));
+      el.dispatchEvent(new MouseEvent("mousemove", opts));
+      window.__firefoxMcpCursor = { x, y };
+      await sleep(rand(8, 22));
+    }
+    scheduleFade(overlay);
+  }
+
+  async function humanClick(el, point, button = 0, clickCount = 1, showCursor = true) {
+    await bezierMove(point.x, point.y, showCursor);
+    const overlay = getOverlayCursor(showCursor);
+    if (overlay) {
+      overlay.style.transform = "translate(-50%,-50%) scale(0.75)";
+      spawnClickRipple(point.x, point.y);
+    }
+    const opts = {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      clientX: point.x,
+      clientY: point.y,
+      button,
+    };
+    el.dispatchEvent(new PointerEvent("pointerover", opts));
+    el.dispatchEvent(new MouseEvent("mouseover", opts));
+    el.dispatchEvent(new PointerEvent("pointerdown", opts));
+    el.dispatchEvent(new MouseEvent("mousedown", opts));
+    await sleep(rand(40, 110));
+    if (overlay) {
+      overlay.style.transform = "translate(-50%,-50%) scale(1)";
+      scheduleFade(overlay);
+    }
+    el.dispatchEvent(new PointerEvent("pointerup", opts));
+    el.dispatchEvent(new MouseEvent("mouseup", opts));
+    if (button === 2) {
+      el.dispatchEvent(new MouseEvent("contextmenu", opts));
+    } else {
+      el.dispatchEvent(new MouseEvent("click", { ...opts, detail: 1 }));
+      if (clickCount === 2) {
+        await sleep(rand(60, 130));
+        if (overlay) spawnClickRipple(point.x, point.y);
+        el.dispatchEvent(new MouseEvent("click", { ...opts, detail: 2 }));
+        el.dispatchEvent(new MouseEvent("dblclick", { ...opts, detail: 2 }));
+      }
+    }
+  }
+
+  return { sleep, rand, pickPointInRect, bezierMove, humanClick };
+}
+
+async function handleAction(action, params) {
+  switch (action) {
+    case "list_tabs": {
+      const tabs = await browser.tabs.query({});
+      return tabs.map((t) => ({
+        tabId: t.id,
+        windowId: t.windowId,
+        active: t.active,
+        title: t.title,
+        url: t.url,
+      }));
+    }
+
+    case "switch_tab": {
+      const tab = await browser.tabs.update(params.tabId, { active: true });
+      await browser.windows.update(tab.windowId, { focused: true });
+      return { tabId: tab.id, title: tab.title, url: tab.url };
+    }
+
+    case "open_tab": {
+      const tab = await browser.tabs.create({
+        url: params.url,
+        active: params.active !== false,
+      });
+      await waitForTabComplete(tab.id);
+      const updated = await browser.tabs.get(tab.id);
+      return { tabId: updated.id, title: updated.title, url: updated.url };
+    }
+
+    case "close_tab": {
+      await browser.tabs.remove(params.tabId);
+      return { closed: params.tabId };
+    }
+
+    case "navigate": {
+      const tab = await resolveTab(params.tabId);
+      const waitPromise = waitForTabComplete(tab.id);
+      await browser.tabs.update(tab.id, { url: params.url });
+      await waitPromise;
+      const updated = await browser.tabs.get(tab.id);
+      return { tabId: updated.id, title: updated.title, url: updated.url };
+    }
+
+    case "go_back": {
+      const tab = await resolveTab(params.tabId);
+      const waitPromise = waitForTabComplete(tab.id, 10000);
+      await browser.tabs.goBack(tab.id);
+      await waitPromise;
+      const updated = await browser.tabs.get(tab.id);
+      return { tabId: updated.id, title: updated.title, url: updated.url };
+    }
+
+    case "go_forward": {
+      const tab = await resolveTab(params.tabId);
+      const waitPromise = waitForTabComplete(tab.id, 10000);
+      await browser.tabs.goForward(tab.id);
+      await waitPromise;
+      const updated = await browser.tabs.get(tab.id);
+      return { tabId: updated.id, title: updated.title, url: updated.url };
+    }
+
+    case "reload": {
+      const tab = await resolveTab(params.tabId);
+      const waitPromise = waitForTabComplete(tab.id);
+      await browser.tabs.reload(tab.id, { bypassCache: Boolean(params.bypassCache) });
+      await waitPromise;
+      const updated = await browser.tabs.get(tab.id);
+      return { tabId: updated.id, title: updated.title, url: updated.url };
+    }
+
+    case "get_page_content": {
+      const tab = await resolveTab(params.tabId);
+      const includeElements = params.includeElements !== false;
+      const maxTextLength = params.maxTextLength || 20000;
+
+      return await runInTab(
+        tab.id,
+        (incEl, maxLen, helperSource) => {
+          const { getCssSelector, isVisible } = new Function(`return (${helperSource})()`)();
+          const rawText = (document.body && document.body.innerText) || "";
+          const text = rawText.slice(0, maxLen);
+
+          let elements = [];
+          if (incEl) {
+            const nodes = document.querySelectorAll(
+              'a[href], button, input, textarea, select, [contenteditable="true"], [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="menuitem"], [role="tab"]'
+            );
+            for (const el of nodes) {
+              if (!isVisible(el)) continue;
+              if (elements.length >= 150) break;
+              const tag = el.tagName.toLowerCase();
+              const rect = el.getBoundingClientRect();
+              const labelText = (
+                el.innerText ||
+                el.value ||
+                el.getAttribute("aria-label") ||
+                el.getAttribute("placeholder") ||
+                el.getAttribute("title") ||
+                ""
+              )
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 100);
+
+              elements.push({
+                tag,
+                type: el.getAttribute("type") || undefined,
+                role: el.getAttribute("role") || undefined,
+                text: labelText || undefined,
+                href: tag === "a" ? el.href : undefined,
+                disabled: el.disabled || el.getAttribute("aria-disabled") === "true" || undefined,
+                checked: typeof el.checked === "boolean" ? el.checked : undefined,
+                rect: {
+                  x: Math.round(rect.left + rect.width / 2),
+                  y: Math.round(rect.top + rect.height / 2),
+                  width: Math.round(rect.width),
+                  height: Math.round(rect.height),
+                },
+                selector: getCssSelector(el),
+              });
+            }
+          }
+
+          return {
+            title: document.title,
+            url: window.location.href,
+            viewport: {
+              width: window.innerWidth,
+              height: window.innerHeight,
+              scrollX: window.scrollX,
+              scrollY: window.scrollY,
+              scrollWidth: document.documentElement.scrollWidth,
+              scrollHeight: document.documentElement.scrollHeight,
+              devicePixelRatio: window.devicePixelRatio || 1,
+            },
+            textLength: rawText.length,
+            truncated: rawText.length > maxLen,
+            text,
+            elements,
+          };
+        },
+        [includeElements, maxTextLength, pageDomHelpers.toString()]
+      );
+    }
+
+    case "find_elements": {
+      const tab = await resolveTab(params.tabId);
+      const limit = params.limit || 50;
+      return await runInTab(
+        tab.id,
+        (selector, query, role, maxItems, helperSource) => {
+          const { getCssSelector, isVisible } = new Function(`return (${helperSource})()`)();
+          const candidates = selector
+            ? Array.from(document.querySelectorAll(selector))
+            : Array.from(document.querySelectorAll("*"));
+          const needle = query ? query.toLowerCase() : null;
+          const results = [];
+
+          for (const el of candidates) {
+            if (results.length >= maxItems) break;
+            if (role && el.getAttribute("role") !== role) continue;
+
+            const text = (
+              el.innerText ||
+              el.value ||
+              el.getAttribute("aria-label") ||
+              el.getAttribute("placeholder") ||
+              el.getAttribute("title") ||
+              ""
+            )
+              .replace(/\s+/g, " ")
+              .trim();
+
+            if (needle) {
+              // Avoid matching huge parent containers when searching by text unless they have direct text
+              if (!text.toLowerCase().includes(needle)) continue;
+              if (!selector && el.children.length > 0) {
+                const childMatches = Array.from(el.children).some((c) =>
+                  (c.innerText || "").toLowerCase().includes(needle)
+                );
+                if (childMatches) continue;
+              }
+            }
+
+            const rect = el.getBoundingClientRect();
+            results.push({
+              tag: el.tagName.toLowerCase(),
+              visible: isVisible(el),
+              text: text.slice(0, 150) || undefined,
+              role: el.getAttribute("role") || undefined,
+              href: el.tagName === "A" ? el.href : undefined,
+              rect: {
+                x: Math.round(rect.left + rect.width / 2),
+                y: Math.round(rect.top + rect.height / 2),
+                width: Math.round(rect.width),
+                height: Math.round(rect.height),
+              },
+              selector: getCssSelector(el),
+            });
+          }
+
+          return { count: results.length, elements: results };
+        },
+        [params.selector || null, params.query || null, params.role || null, limit, pageDomHelpers.toString()]
+      );
+    }
+
+    case "get_page_html": {
+      const tab = await resolveTab(params.tabId);
+      const maxLength = params.maxLength || 50000;
+      return await runInTab(
+        tab.id,
+        (selector, outer, maxLen) => {
+          const target = selector ? document.querySelector(selector) : document.documentElement;
+          if (!target) {
+            throw new Error(`Element not found for selector: ${selector}`);
+          }
+          const html = outer !== false ? target.outerHTML : target.innerHTML;
+          return {
+            length: html.length,
+            truncated: html.length > maxLen,
+            html: html.slice(0, maxLen),
+          };
+        },
+        [params.selector || null, params.outer !== false, maxLength]
+      );
+    }
+
+    case "wait_for_selector": {
+      const tab = await resolveTab(params.tabId);
+      const state = params.state || "visible";
+      const timeoutMs = params.timeoutMs || 10000;
+      const deadline = Date.now() + timeoutMs;
+
+      while (Date.now() < deadline) {
+        const matched = await runInTab(
+          tab.id,
+          (selector, targetState) => {
+            const el = document.querySelector(selector);
+            if (targetState === "hidden") {
+              if (!el) return true;
+              const rect = el.getBoundingClientRect();
+              const style = window.getComputedStyle(el);
+              return rect.width === 0 || rect.height === 0 || style.visibility === "hidden" || style.display === "none";
+            }
+            if (!el) return false;
+            if (targetState === "attached") return true;
+            const rect = el.getBoundingClientRect();
+            const style = window.getComputedStyle(el);
+            return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+          },
+          [params.selector, state]
+        );
+        if (matched) {
+          return { found: true, selector: params.selector, state };
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for selector "${params.selector}" (${state})`);
+    }
+
+    case "click_element": {
+      requireInteraction();
+      const tab = await resolveTab(params.tabId);
+      const isHuman = Boolean(settings.humanMode);
+      const showCursor = settings.showCursor !== false;
+      return await runInTab(
+        tab.id,
+        async (selector, human, helperSrc, showVis) => {
+          const el = document.querySelector(selector);
+          if (!el) {
+            throw new Error(`Element not found for selector: ${selector}`);
+          }
+          if (!human) {
+            el.scrollIntoView({ behavior: "instant", block: "center" });
+            el.click();
+            return { clicked: selector, tag: el.tagName.toLowerCase() };
+          }
+          const { sleep, rand, pickPointInRect, humanClick } = new Function(`return (${helperSrc})()`)();
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          await sleep(rand(180, 380));
+          const pt = pickPointInRect(el.getBoundingClientRect());
+          await humanClick(el, pt, 0, 1, showVis);
+          return { clicked: selector, tag: el.tagName.toLowerCase(), human: true, point: pt };
+        },
+        [params.selector, isHuman, isHuman ? humanDomHelpers.toString() : "", showCursor]
+      );
+    }
+
+    case "click_at": {
+      requireInteraction();
+      const tab = await resolveTab(params.tabId);
+      const isHuman = Boolean(settings.humanMode);
+      const showCursor = settings.showCursor !== false;
+      return await runInTab(
+        tab.id,
+        async (x, y, button, clickCount, human, helperSrc, showVis) => {
+          const el = document.elementFromPoint(x, y);
+          if (!el) {
+            throw new Error(`No element found at coordinates (${x}, ${y})`);
+          }
+          const btnCode = button === "right" ? 2 : button === "middle" ? 1 : 0;
+          if (human) {
+            const { humanClick, rand } = new Function(`return (${helperSrc})()`)();
+            const pt = {
+              x: Math.round(x + rand(-2, 2)),
+              y: Math.round(y + rand(-2, 2)),
+            };
+            await humanClick(el, pt, btnCode, clickCount, showVis);
+            return {
+              x: pt.x,
+              y: pt.y,
+              button,
+              clickCount,
+              human: true,
+              tag: el.tagName.toLowerCase(),
+              text: (el.innerText || "").trim().slice(0, 80) || undefined,
+            };
+          }
+          const opts = {
+            bubbles: true,
+            cancelable: true,
+            view: window,
+            clientX: x,
+            clientY: y,
+            button: btnCode,
+          };
+          el.dispatchEvent(new PointerEvent("pointerdown", opts));
+          el.dispatchEvent(new MouseEvent("mousedown", opts));
+          el.dispatchEvent(new PointerEvent("pointerup", opts));
+          el.dispatchEvent(new MouseEvent("mouseup", opts));
+          if (btnCode === 2) {
+            el.dispatchEvent(new MouseEvent("contextmenu", opts));
+          } else {
+            el.dispatchEvent(new MouseEvent("click", { ...opts, detail: 1 }));
+            if (clickCount === 2) {
+              el.dispatchEvent(new MouseEvent("click", { ...opts, detail: 2 }));
+              el.dispatchEvent(new MouseEvent("dblclick", { ...opts, detail: 2 }));
+            }
+          }
+          return {
+            x,
+            y,
+            button,
+            clickCount,
+            tag: el.tagName.toLowerCase(),
+            text: (el.innerText || "").trim().slice(0, 80) || undefined,
+          };
+        },
+        [params.x, params.y, params.button || "left", params.clickCount || 1, isHuman, isHuman ? humanDomHelpers.toString() : "", showCursor]
+      );
+    }
+
+    case "hover_element": {
+      requireInteraction();
+      const tab = await resolveTab(params.tabId);
+      const isHuman = Boolean(settings.humanMode);
+      const showCursor = settings.showCursor !== false;
+      return await runInTab(
+        tab.id,
+        async (selector, human, helperSrc, showVis) => {
+          const el = document.querySelector(selector);
+          if (!el) {
+            throw new Error(`Element not found for selector: ${selector}`);
+          }
+          if (human) {
+            const { sleep, rand, pickPointInRect, bezierMove } = new Function(`return (${helperSrc})()`)();
+            el.scrollIntoView({ behavior: "smooth", block: "center" });
+            await sleep(rand(150, 320));
+            const pt = pickPointInRect(el.getBoundingClientRect());
+            await bezierMove(pt.x, pt.y, showVis);
+            const opts = { bubbles: true, cancelable: true, view: window, clientX: pt.x, clientY: pt.y };
+            el.dispatchEvent(new PointerEvent("pointerover", opts));
+            el.dispatchEvent(new PointerEvent("pointerenter", { ...opts, bubbles: false }));
+            el.dispatchEvent(new MouseEvent("mouseover", opts));
+            el.dispatchEvent(new MouseEvent("mouseenter", { ...opts, bubbles: false }));
+            return { hovered: selector, tag: el.tagName.toLowerCase(), human: true };
+          }
+          el.scrollIntoView({ behavior: "instant", block: "center" });
+          const rect = el.getBoundingClientRect();
+          const opts = {
+            bubbles: true,
+            cancelable: true,
+            view: window,
+            clientX: rect.left + rect.width / 2,
+            clientY: rect.top + rect.height / 2,
+          };
+          el.dispatchEvent(new PointerEvent("pointerover", opts));
+          el.dispatchEvent(new PointerEvent("pointerenter", { ...opts, bubbles: false }));
+          el.dispatchEvent(new MouseEvent("mouseover", opts));
+          el.dispatchEvent(new MouseEvent("mouseenter", { ...opts, bubbles: false }));
+          el.dispatchEvent(new MouseEvent("mousemove", opts));
+          return { hovered: selector, tag: el.tagName.toLowerCase() };
+        },
+        [params.selector, isHuman, isHuman ? humanDomHelpers.toString() : "", showCursor]
+      );
+    }
+
+    case "fill_input": {
+      requireInteraction();
+      const tab = await resolveTab(params.tabId);
+      const isHuman = Boolean(settings.humanMode);
+      const showCursor = settings.showCursor !== false;
+      return await runInTab(
+        tab.id,
+        async (selector, value, submit, human, helperSrc, showVis) => {
+          const el = document.querySelector(selector);
+          if (!el) {
+            throw new Error(`Element not found for selector: ${selector}`);
+          }
+          el.scrollIntoView({ behavior: human ? "smooth" : "instant", block: "center" });
+          if (human) {
+            const { sleep, rand, pickPointInRect, humanClick } = new Function(`return (${helperSrc})()`)();
+            await sleep(rand(150, 320));
+            await humanClick(el, pickPointInRect(el.getBoundingClientRect()), 0, 1, showVis);
+            await sleep(rand(80, 180));
+          }
+          el.focus();
+
+          const setNativeValue = (target, val) => {
+            const proto =
+              target.tagName === "TEXTAREA"
+                ? window.HTMLTextAreaElement.prototype
+                : target.tagName === "SELECT"
+                ? window.HTMLSelectElement.prototype
+                : window.HTMLInputElement.prototype;
+            const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
+            if (descriptor && descriptor.set) {
+              descriptor.set.call(target, val);
+            } else {
+              target.value = val;
+            }
+          };
+
+          if (el.isContentEditable) {
+            if (human) {
+              const { sleep, rand } = new Function(`return (${helperSrc})()`)();
+              el.textContent = "";
+              for (const ch of value) {
+                el.dispatchEvent(new KeyboardEvent("keydown", { key: ch, bubbles: true }));
+                el.textContent += ch;
+                el.dispatchEvent(new InputEvent("input", { bubbles: true, data: ch, inputType: "insertText" }));
+                el.dispatchEvent(new KeyboardEvent("keyup", { key: ch, bubbles: true }));
+                await sleep(ch === " " || /[.,!?]/.test(ch) ? rand(70, 160) : rand(35, 110));
+              }
+            } else {
+              el.textContent = value;
+              el.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
+            }
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+          } else if (el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio")) {
+            const desired = value === "true" || value === "1" || value === "on";
+            if (el.checked !== desired) {
+              el.click();
+            }
+          } else if (human && el.tagName !== "SELECT") {
+            const { sleep, rand } = new Function(`return (${helperSrc})()`)();
+            setNativeValue(el, "");
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            let current = "";
+            for (const ch of value) {
+              current += ch;
+              el.dispatchEvent(new KeyboardEvent("keydown", { key: ch, bubbles: true }));
+              setNativeValue(el, current);
+              el.dispatchEvent(new InputEvent("input", { bubbles: true, data: ch, inputType: "insertText" }));
+              el.dispatchEvent(new KeyboardEvent("keyup", { key: ch, bubbles: true }));
+              await sleep(ch === " " || /[.,!?]/.test(ch) ? rand(70, 160) : rand(35, 110));
+            }
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+          } else {
+            setNativeValue(el, value);
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+
+          if (submit) {
+            if (human) {
+              const { sleep, rand } = new Function(`return (${helperSrc})()`)();
+              await sleep(rand(150, 320));
+            }
+            el.dispatchEvent(
+              new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true })
+            );
+            el.dispatchEvent(
+              new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true })
+            );
+            if (el.form && typeof el.form.requestSubmit === "function") {
+              el.form.requestSubmit();
+            } else if (el.form) {
+              el.form.submit();
+            }
+          }
+
+          return { filled: selector, valueLength: value.length, submitted: Boolean(submit), human };
+        },
+        [params.selector, params.value, Boolean(params.submit), isHuman, isHuman ? humanDomHelpers.toString() : "", showCursor]
+      );
+    }
+
+    case "select_option": {
+      requireInteraction();
+      const tab = await resolveTab(params.tabId);
+      return await runInTab(
+        tab.id,
+        (selector, value, label, index) => {
+          const el = document.querySelector(selector);
+          if (!el || el.tagName !== "SELECT") {
+            throw new Error(`Select element not found for selector: ${selector}`);
+          }
+          el.scrollIntoView({ behavior: "instant", block: "center" });
+          const options = Array.from(el.options);
+          let target = null;
+          if (typeof value === "string") {
+            target = options.find((o) => o.value === value);
+          } else if (typeof label === "string") {
+            target = options.find((o) => o.text.trim() === label || o.label === label);
+          } else if (typeof index === "number") {
+            target = options[index];
+          }
+          if (!target) {
+            throw new Error("Matching option not found in <select>");
+          }
+          el.value = target.value;
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return { selectedValue: target.value, selectedText: target.text.trim() };
+        },
+        [params.selector, params.value ?? null, params.label ?? null, params.index ?? null]
+      );
+    }
+
+    case "press_key": {
+      requireInteraction();
+      const tab = await resolveTab(params.tabId);
+      return await runInTab(
+        tab.id,
+        (key, modifiers, selector) => {
+          const target = selector ? document.querySelector(selector) : document.activeElement || document.body;
+          if (!target) {
+            throw new Error(`Target element not found for selector: ${selector}`);
+          }
+          if (selector && typeof target.focus === "function") {
+            target.focus();
+          }
+          const mods = new Set(modifiers || []);
+          const opts = {
+            key,
+            code: key.length === 1 ? `Key${key.toUpperCase()}` : key,
+            keyCode: key === "Enter" ? 13 : key === "Escape" ? 27 : key === "Tab" ? 9 : key.charCodeAt(0),
+            ctrlKey: mods.has("Control"),
+            shiftKey: mods.has("Shift"),
+            altKey: mods.has("Alt"),
+            metaKey: mods.has("Meta"),
+            bubbles: true,
+            cancelable: true,
+          };
+          target.dispatchEvent(new KeyboardEvent("keydown", opts));
+          if (key === "Enter" || key.length === 1) {
+            target.dispatchEvent(new KeyboardEvent("keypress", opts));
+          }
+          target.dispatchEvent(new KeyboardEvent("keyup", opts));
+          if (key === "Enter" && target.form && typeof target.form.requestSubmit === "function") {
+            target.form.requestSubmit();
+          }
+          return { pressed: key, targetTag: target.tagName.toLowerCase() };
+        },
+        [params.key, params.modifiers || [], params.selector || null]
+      );
+    }
+
+    case "scroll_page": {
+      requireInteraction();
+      const tab = await resolveTab(params.tabId);
+      const isHuman = Boolean(settings.humanMode);
+      return await runInTab(
+        tab.id,
+        async (direction, pixels, selector, human) => {
+          const behavior = human ? "smooth" : "instant";
+          if (selector) {
+            const el = document.querySelector(selector);
+            if (!el) throw new Error(`Element not found for selector: ${selector}`);
+            el.scrollIntoView({ behavior, block: "center" });
+          } else if (direction === "top") {
+            window.scrollTo({ top: 0, behavior });
+          } else if (direction === "bottom") {
+            window.scrollTo({ top: document.documentElement.scrollHeight, behavior });
+          } else if (direction === "up") {
+            window.scrollBy({ top: -Math.abs(pixels), behavior });
+          } else {
+            window.scrollBy({ top: Math.abs(pixels), behavior });
+          }
+          if (human) {
+            await new Promise((r) => setTimeout(r, 250 + Math.random() * 200));
+          }
+          return {
+            scrollX: window.scrollX,
+            scrollY: window.scrollY,
+            scrollHeight: document.documentElement.scrollHeight,
+            human,
+          };
+        },
+        [params.direction || "down", params.pixels || 600, params.selector || null, isHuman]
+      );
+    }
+
+    case "take_screenshot": {
+      const tab = await resolveTab(params.tabId);
+      const fullPage = Boolean(params.fullPage);
+      const selector = params.selector;
+
+      if ((fullPage || selector) && typeof browser.tabs.captureTab === "function") {
+        const rectInfo = await runInTab(
+          tab.id,
+          (sel, isFull) => {
+            if (sel) {
+              const el = document.querySelector(sel);
+              if (!el) return { error: `Element not found: ${sel}` };
+              el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+              const r = el.getBoundingClientRect();
+              return {
+                rect: {
+                  x: Math.max(0, Math.round(r.left + window.scrollX)),
+                  y: Math.max(0, Math.round(r.top + window.scrollY)),
+                  width: Math.max(1, Math.round(r.width)),
+                  height: Math.max(1, Math.round(r.height)),
+                },
+                width: Math.round(r.width),
+                height: Math.round(r.height),
+                devicePixelRatio: window.devicePixelRatio || 1,
+              };
+            }
+            if (isFull) {
+              const w = Math.max(document.documentElement.scrollWidth, document.body ? document.body.scrollWidth : 0, window.innerWidth);
+              const h = Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0, window.innerHeight);
+              return {
+                rect: { x: 0, y: 0, width: w, height: h },
+                width: w,
+                height: h,
+                devicePixelRatio: window.devicePixelRatio || 1,
+              };
+            }
+            return null;
+          },
+          [selector || null, fullPage]
+        );
+
+        if (rectInfo && rectInfo.error) {
+          throw new Error(rectInfo.error);
+        }
+
+        const dataUrl = await browser.tabs.captureTab(tab.id, {
+          format: "png",
+          rect: rectInfo ? rectInfo.rect : undefined,
+        });
+        const base64 = dataUrl.replace(/^data:image\/png;base64,/, "");
+        return {
+          mimeType: "image/png",
+          base64,
+          tabId: tab.id,
+          url: tab.url,
+          width: rectInfo ? rectInfo.width : undefined,
+          height: rectInfo ? rectInfo.height : undefined,
+          devicePixelRatio: rectInfo ? rectInfo.devicePixelRatio : undefined,
+        };
+      }
+
+      if (!tab.active) {
+        await browser.tabs.update(tab.id, { active: true });
+      }
+      const dims = await runInTab(tab.id, () => ({
+        width: window.innerWidth,
+        height: window.innerHeight,
+        devicePixelRatio: window.devicePixelRatio || 1,
+      })).catch(() => ({}));
+
+      const dataUrl = await browser.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+      const base64 = dataUrl.replace(/^data:image\/png;base64,/, "");
+      return {
+        mimeType: "image/png",
+        base64,
+        tabId: tab.id,
+        url: tab.url,
+        ...dims,
+      };
+    }
+
+    case "execute_js": {
+      if (!settings.allowInteraction || !settings.allowJs) {
+        throw new Error("JavaScript execution is disabled in Firefox MCP Bridge popup settings");
+      }
+      const tab = await resolveTab(params.tabId);
+      const result = await runInTab(
+        tab.id,
+        async (userCode) => {
+          let fn;
+          try {
+            fn = new Function(`return (async () => { return (${userCode}); })()`);
+          } catch {
+            fn = new Function(`return (async () => { ${userCode} })()`);
+          }
+          const value = await fn();
+          return value === undefined ? null : JSON.parse(JSON.stringify(value));
+        },
+        [params.code]
+      );
+      return { result };
+    }
+
+    case "get_console_logs": {
+      const tab = await resolveTab(params.tabId);
+      return await runInTab(
+        tab.id,
+        (installIfMissing, clearAfter) => {
+          const pageWin = window.wrappedJSObject || window;
+          if (!pageWin.__firefoxMcpConsoleHooked && installIfMissing) {
+            const logs = [];
+            pageWin.__firefoxMcpLogs = logs;
+            pageWin.__firefoxMcpConsoleHooked = true;
+            const pushLog = (level, args) => {
+              try {
+                const text = Array.from(args)
+                  .map((a) => {
+                    if (typeof a === "string") return a;
+                    try {
+                      return JSON.stringify(a);
+                    } catch {
+                      return String(a);
+                    }
+                  })
+                  .join(" ");
+                logs.push({ level, text: text.slice(0, 1000), time: new Date().toISOString() });
+                if (logs.length > 200) logs.shift();
+              } catch {
+                // ignore
+              }
+            };
+
+            for (const level of ["log", "info", "warn", "error", "debug"]) {
+              const orig = pageWin.console[level];
+              if (typeof orig === "function") {
+                const wrapped = function (...args) {
+                  pushLog(level, args);
+                  return orig.apply(pageWin.console, args);
+                };
+                pageWin.console[level] =
+                  typeof exportFunction === "function"
+                    ? exportFunction(wrapped, pageWin)
+                    : wrapped;
+              }
+            }
+
+            const onErr = (ev) => {
+              pushLog("uncaught_error", [ev.message || String(ev.error || "Error")]);
+            };
+            const onRej = (ev) => {
+              pushLog("unhandled_rejection", [String(ev.reason || "Promise rejected")]);
+            };
+            window.addEventListener("error", onErr);
+            window.addEventListener("unhandledrejection", onRej);
+          }
+
+          const rawLogs = pageWin.__firefoxMcpLogs ? Array.from(pageWin.__firefoxMcpLogs) : [];
+          const out = rawLogs.map((item) => ({
+            level: item.level,
+            text: item.text,
+            time: item.time,
+          }));
+          if (clearAfter && pageWin.__firefoxMcpLogs) {
+            pageWin.__firefoxMcpLogs.length = 0;
+          }
+          return { hooked: Boolean(pageWin.__firefoxMcpConsoleHooked), count: out.length, logs: out };
+        },
+        [params.installHook !== false, Boolean(params.clear)]
+      );
+    }
+
+    case "get_network_requests": {
+      const limit = params.limit || 50;
+      let items = networkLogs;
+      if (typeof params.tabId === "number") {
+        items = items.filter((r) => r.tabId === params.tabId);
+      }
+      if (params.urlFilter) {
+        const needle = params.urlFilter.toLowerCase();
+        items = items.filter((r) => r.url.toLowerCase().includes(needle));
+      }
+      const sliced = items.slice(-limit);
+      if (params.clear) {
+        networkLogs.length = 0;
+      }
+      return { count: sliced.length, requests: sliced };
+    }
+
+    case "get_cookies": {
+      const query = {};
+      if (params.url) {
+        query.url = params.url;
+      } else if (typeof params.tabId === "number" || !params.domain) {
+        const tab = await resolveTab(params.tabId);
+        if (tab.url && /^https?:/.test(tab.url)) {
+          query.url = tab.url;
+        }
+      }
+      if (params.domain) query.domain = params.domain;
+      if (params.name) query.name = params.name;
+
+      const cookies = await browser.cookies.getAll(query);
+      return {
+        count: cookies.length,
+        cookies: cookies.map((c) => ({
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path,
+          secure: c.secure,
+          httpOnly: c.httpOnly,
+          expirationDate: c.expirationDate,
+        })),
+      };
+    }
+
+    case "set_cookie": {
+      requireInteraction();
+      const cookie = await browser.cookies.set({
+        url: params.url,
+        name: params.name,
+        value: params.value,
+        domain: params.domain,
+        path: params.path || "/",
+        secure: params.secure,
+        httpOnly: params.httpOnly,
+        expirationDate: params.expirationDate,
+      });
+      return { set: Boolean(cookie), name: params.name, url: params.url };
+    }
+
+    case "delete_cookie": {
+      requireInteraction();
+      const removed = await browser.cookies.remove({
+        url: params.url,
+        name: params.name,
+      });
+      return { removed: Boolean(removed), name: params.name, url: params.url };
+    }
+
+    case "get_storage": {
+      const tab = await resolveTab(params.tabId);
+      const storageType = params.type || "both";
+      return await runInTab(
+        tab.id,
+        (type) => {
+          const readStore = (store) => {
+            const out = {};
+            for (let i = 0; i < store.length; i++) {
+              const k = store.key(i);
+              out[k] = store.getItem(k);
+            }
+            return out;
+          };
+          const res = {};
+          if (type === "local" || type === "both") {
+            res.localStorage = readStore(window.localStorage);
+          }
+          if (type === "session" || type === "both") {
+            res.sessionStorage = readStore(window.sessionStorage);
+          }
+          return res;
+        },
+        [storageType]
+      );
+    }
+
+    case "set_storage": {
+      requireInteraction();
+      const tab = await resolveTab(params.tabId);
+      const storageType = params.type || "local";
+      return await runInTab(
+        tab.id,
+        (type, key, value) => {
+          const store = type === "session" ? window.sessionStorage : window.localStorage;
+          store.setItem(key, value);
+          return { ok: true, type, key };
+        },
+        [storageType, params.key, params.value]
+      );
+    }
+
+    case "delete_storage": {
+      requireInteraction();
+      const tab = await resolveTab(params.tabId);
+      const storageType = params.type || "local";
+      return await runInTab(
+        tab.id,
+        (type, key, clearAll) => {
+          const store = type === "session" ? window.sessionStorage : window.localStorage;
+          if (clearAll) {
+            store.clear();
+            return { ok: true, type, cleared: true };
+          }
+          store.removeItem(key);
+          return { ok: true, type, key, deleted: true };
+        },
+        [storageType, params.key || null, Boolean(params.clearAll)]
+      );
+    }
+
+    case "drag_and_drop": {
+      requireInteraction();
+      const tab = await resolveTab(params.tabId);
+      return await runInTab(
+        tab.id,
+        (sourceSelector, targetSelector) => {
+          const src = document.querySelector(sourceSelector);
+          if (!src) throw new Error(`Source element not found: ${sourceSelector}`);
+          const dst = document.querySelector(targetSelector);
+          if (!dst) throw new Error(`Target element not found: ${targetSelector}`);
+
+          src.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+          const sr = src.getBoundingClientRect();
+          const dr = dst.getBoundingClientRect();
+          const sx = sr.left + sr.width / 2;
+          const sy = sr.top + sr.height / 2;
+          const dx = dr.left + dr.width / 2;
+          const dy = dr.top + dr.height / 2;
+
+          const dataTransfer = new DataTransfer();
+          src.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, clientX: sx, clientY: sy }));
+          src.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, clientX: sx, clientY: sy, dataTransfer }));
+          dst.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, clientX: dx, clientY: dy, dataTransfer }));
+          dst.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, clientX: dx, clientY: dy, dataTransfer }));
+          dst.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, clientX: dx, clientY: dy, dataTransfer }));
+          src.dispatchEvent(new DragEvent("dragend", { bubbles: true, cancelable: true, clientX: dx, clientY: dy, dataTransfer }));
+          dst.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, clientX: dx, clientY: dy }));
+          return { ok: true, sourceSelector, targetSelector };
+        },
+        [params.sourceSelector, params.targetSelector]
+      );
+    }
+
+    case "upload_file": {
+      requireInteraction();
+      const tab = await resolveTab(params.tabId);
+      return await runInTab(
+        tab.id,
+        (selector, filename, mimeType, base64) => {
+          const input = document.querySelector(selector);
+          if (!input) throw new Error(`File input not found: ${selector}`);
+          const bin = atob(base64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) {
+            bytes[i] = bin.charCodeAt(i);
+          }
+          const file = new File([bytes], filename, { type: mimeType || "application/octet-stream" });
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          input.files = dt.files;
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+          return { ok: true, selector, filename, size: bytes.length };
+        },
+        [params.selector, params.filename, params.mimeType || "application/octet-stream", params.base64]
+      );
+    }
+
+    case "get_history": {
+      const query = {
+        text: params.query || "",
+        maxResults: params.maxResults || 50,
+      };
+      if (typeof params.startTime === "number") {
+        query.startTime = params.startTime;
+      }
+      const items = await browser.history.search(query);
+      return {
+        count: items.length,
+        items: items.map((h) => ({
+          id: h.id,
+          url: h.url,
+          title: h.title,
+          lastVisitTime: h.lastVisitTime,
+          visitCount: h.visitCount,
+        })),
+      };
+    }
+
+    case "get_bookmarks": {
+      const items = params.query
+        ? await browser.bookmarks.search({ query: params.query })
+        : await browser.bookmarks.getRecent(params.maxResults || 50);
+      const limited = items.slice(0, params.maxResults || 50);
+      return {
+        count: limited.length,
+        bookmarks: limited.map((b) => ({
+          id: b.id,
+          title: b.title,
+          url: b.url,
+          type: b.type,
+          parentId: b.parentId,
+          dateAdded: b.dateAdded,
+        })),
+      };
+    }
+
+    case "get_downloads": {
+      const items = await browser.downloads.search({
+        limit: params.limit || 30,
+        orderBy: ["-startTime"],
+      });
+      return {
+        count: items.length,
+        downloads: items.map((d) => ({
+          id: d.id,
+          filename: d.filename,
+          url: d.url,
+          state: d.state,
+          bytesReceived: d.bytesReceived,
+          totalBytes: d.totalBytes,
+          startTime: d.startTime,
+          endTime: d.endTime,
+          error: d.error,
+        })),
+      };
+    }
+
+    case "download_url": {
+      requireInteraction();
+      const opts = { url: params.url };
+      if (params.filename) opts.filename = params.filename;
+      const downloadId = await browser.downloads.download(opts);
+      return { ok: true, downloadId, url: params.url };
+    }
+
+    case "list_windows": {
+      const wins = await browser.windows.getAll({ populate: false });
+      return wins.map((w) => ({
+        windowId: w.id,
+        focused: w.focused,
+        type: w.type,
+        state: w.state,
+        width: w.width,
+        height: w.height,
+        left: w.left,
+        top: w.top,
+        incognito: w.incognito,
+      }));
+    }
+
+    case "resize_window": {
+      const win =
+        typeof params.windowId === "number"
+          ? await browser.windows.get(params.windowId)
+          : await browser.windows.getCurrent();
+      const updateInfo = {};
+      if (params.state) updateInfo.state = params.state;
+      if (typeof params.width === "number") updateInfo.width = params.width;
+      if (typeof params.height === "number") updateInfo.height = params.height;
+      const updated = await browser.windows.update(win.id, updateInfo);
+      return {
+        windowId: updated.id,
+        state: updated.state,
+        width: updated.width,
+        height: updated.height,
+      };
+    }
+
+    case "set_human_mode": {
+      settings.humanMode = Boolean(params.enabled);
+      if (typeof params.showCursor === "boolean") {
+        settings.showCursor = params.showCursor;
+      }
+      await browser.storage.local.set({
+        humanMode: settings.humanMode,
+        showCursor: settings.showCursor,
+      });
+      return { humanMode: settings.humanMode, showCursor: settings.showCursor };
+    }
+
+    default:
+      throw new Error(`Unknown action: ${action}`);
+  }
+}
+
+browser.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.type === "get_status") {
+    sendResponse({
+      connected: Boolean(socket && socket.readyState === WebSocket.OPEN),
+      settings,
+      logs: actionLogs,
+    });
+    return true;
+  }
+
+  if (msg.type === "update_settings") {
+    settings = { ...settings, ...msg.settings };
+    browser.storage.local.set(settings).then(() => {
+      if (msg.reconnect) {
+        connect();
+      }
+      sendResponse({ ok: true, settings });
+    });
+    return true;
+  }
+
+  if (msg.type === "reconnect") {
+    connect();
+    sendResponse({ ok: true });
+    return true;
+  }
+
+  return false;
+});
+
+loadSettings().then(() => {
+  updateBadge(false);
+  connect();
+});
