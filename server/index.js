@@ -949,6 +949,43 @@ server.tool(
     runAction("search_browser", { query, maxResults, searchTabContent }, 20000)
 );
 
+server.tool(
+  "get_page_snapshot",
+  "Get a compact, token-efficient accessibility/ref snapshot of visible headings and interactive elements (e.g. '[e12] button \"Submit\"'). Use the returned ref ('e12') directly in click_element, fill_input, hover_element, select_option, or highlight_element.",
+  {
+    offset: z.number().int().min(0).optional().default(0).describe("Pagination offset"),
+    limit: z.number().int().min(10).max(250).optional().default(100).describe("Maximum number of lines to return"),
+    tabId: z.number().int().optional().describe("Optional tabId; defaults to the active tab"),
+  },
+  async ({ offset, limit, tabId }) => runAction("get_page_snapshot", { offset, limit, tabId })
+);
+
+server.tool(
+  "list_scripts",
+  "List all <script> tags loaded on the page (external src URLs and inline script sizes).",
+  {
+    tabId: z.number().int().optional().describe("Optional tabId; defaults to the active tab"),
+  },
+  async ({ tabId }) => runAction("list_scripts", { tabId })
+);
+
+server.tool(
+  "search_scripts",
+  "Search for a substring inside inline and external JavaScript files loaded on the page.",
+  {
+    query: z.string().min(1).describe("Case-insensitive substring to search in JS code"),
+    includeExternal: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe("Also fetch and search external <script src> files"),
+    maxMatches: z.number().int().min(1).max(50).optional().default(20).describe("Maximum matches to return"),
+    tabId: z.number().int().optional().describe("Optional tabId; defaults to the active tab"),
+  },
+  async ({ query, includeExternal, maxMatches, tabId }) =>
+    runAction("search_scripts", { query, includeExternal, maxMatches, tabId }, 30000)
+);
+
 async function main() {
   await bridge.start();
   const transport = new StdioServerTransport();

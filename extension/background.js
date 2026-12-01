@@ -925,7 +925,10 @@ async function handleAction(action, params) {
       return await runInTab(
         tab.id,
         async (selector, human, helperSrc, showVis) => {
-          const el = document.querySelector(selector);
+          const refM = /^@?(e\d+)$/i.exec(String(selector).trim());
+          const el = refM
+            ? document.querySelector(`[data-mcp-ref="${refM[1].toLowerCase()}"]`)
+            : document.querySelector(selector);
           if (!el) {
             throw new Error(`Element not found for selector: ${selector}`);
           }
@@ -1017,7 +1020,10 @@ async function handleAction(action, params) {
       return await runInTab(
         tab.id,
         async (selector, human, helperSrc, showVis) => {
-          const el = document.querySelector(selector);
+          const refM = /^@?(e\d+)$/i.exec(String(selector).trim());
+          const el = refM
+            ? document.querySelector(`[data-mcp-ref="${refM[1].toLowerCase()}"]`)
+            : document.querySelector(selector);
           if (!el) {
             throw new Error(`Element not found for selector: ${selector}`);
           }
@@ -1062,7 +1068,10 @@ async function handleAction(action, params) {
       return await runInTab(
         tab.id,
         async (selector, value, submit, human, helperSrc, showVis) => {
-          const el = document.querySelector(selector);
+          const refM = /^@?(e\d+)$/i.exec(String(selector).trim());
+          const el = refM
+            ? document.querySelector(`[data-mcp-ref="${refM[1].toLowerCase()}"]`)
+            : document.querySelector(selector);
           if (!el) {
             throw new Error(`Element not found for selector: ${selector}`);
           }
@@ -1161,7 +1170,10 @@ async function handleAction(action, params) {
       return await runInTab(
         tab.id,
         (selector, value, label, index) => {
-          const el = document.querySelector(selector);
+          const refM = /^@?(e\d+)$/i.exec(String(selector).trim());
+          const el = refM
+            ? document.querySelector(`[data-mcp-ref="${refM[1].toLowerCase()}"]`)
+            : document.querySelector(selector);
           if (!el || el.tagName !== "SELECT") {
             throw new Error(`Select element not found for selector: ${selector}`);
           }
@@ -1813,7 +1825,10 @@ async function handleAction(action, params) {
       return await runInTab(
         tab.id,
         async (selector, durMs, badgeText, helperSrc) => {
-          const el = document.querySelector(selector);
+          const refM = /^@?(e\d+)$/i.exec(String(selector).trim());
+          const el = refM
+            ? document.querySelector(`[data-mcp-ref="${refM[1].toLowerCase()}"]`)
+            : document.querySelector(selector);
           if (!el) {
             throw new Error(`Element not found for selector: ${selector}`);
           }
@@ -2059,6 +2074,189 @@ async function handleAction(action, params) {
           title: b.title,
           url: b.url,
         })),
+      });
+    }
+
+    case "get_page_snapshot": {
+      const tab = await resolveTab(params.tabId);
+      const offset = Math.max(0, Number(params.offset) || 0);
+      const limit = Math.min(250, Math.max(10, Number(params.limit) || 100));
+      const doMask = settings.maskSecrets !== false;
+
+      const res = await runInTab(
+        tab.id,
+        (off, lim, maskInputs, helperSource) => {
+          const { isVisible } = new Function(`return (${helperSource})()`)();
+          const nodes = document.querySelectorAll(
+            'h1, h2, h3, a[href], button, input, textarea, select, [contenteditable="true"], [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="tab"]'
+          );
+
+          const lines = [];
+          let refCounter = 0;
+          let totalVisible = 0;
+
+          for (const el of nodes) {
+            if (!isVisible(el)) continue;
+            const tag = el.tagName.toLowerCase();
+            if (/^h[1-3]$/.test(tag)) {
+              const txt = (el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 120);
+              if (!txt) continue;
+              totalVisible++;
+              if (totalVisible > off && lines.length < lim) {
+                lines.push(`heading[${tag[1]}] "${txt}"`);
+              }
+              continue;
+            }
+
+            refCounter++;
+            const refId = `e${refCounter}`;
+            el.setAttribute("data-mcp-ref", refId);
+
+            totalVisible++;
+            if (totalVisible <= off || lines.length >= lim) continue;
+
+            const inputType = (el.getAttribute("type") || "").toLowerCase();
+            const autoComplete = (el.getAttribute("autocomplete") || "").toLowerCase();
+            const isSensitive =
+              inputType === "password" ||
+              /one-time-code|cc-number|cc-csc|current-password|new-password/.test(autoComplete);
+
+            const role = el.getAttribute("role") || (tag === "a" ? "link" : tag);
+            let label = (
+              el.innerText ||
+              el.getAttribute("aria-label") ||
+              el.getAttribute("placeholder") ||
+              el.getAttribute("title") ||
+              ""
+            )
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 90);
+
+            const parts = [`[${refId}]`, inputType && tag === "input" ? `${tag}[${inputType}]` : role];
+            if (label) parts.push(`"${label}"`);
+            if ((tag === "input" || tag === "textarea" || tag === "select") && el.value) {
+              const val = maskInputs && isSensitive ? "•••" : String(el.value).replace(/\s+/g, " ").slice(0, 60);
+              parts.push(`value="${val}"`);
+            }
+            if (tag === "a" && el.href) {
+              parts.push(`-> ${el.href.slice(0, 120)}`);
+            }
+            if (el.disabled) parts.push("(disabled)");
+            lines.push(parts.join(" "));
+          }
+
+          return {
+            title: document.title,
+            url: window.location.href,
+            totalVisible,
+            offset: off,
+            returned: lines.length,
+            hasMore: off + lines.length < totalVisible,
+            snapshot: lines.join("\n"),
+          };
+        },
+        [offset, limit, doMask, pageDomHelpers.toString()]
+      );
+      return maskDeep(res);
+    }
+
+    case "list_scripts": {
+      const tab = await resolveTab(params.tabId);
+      const res = await runInTab(tab.id, () => {
+        const scripts = Array.from(document.querySelectorAll("script"));
+        return {
+          url: window.location.href,
+          count: scripts.length,
+          scripts: scripts.map((s, idx) => ({
+            index: idx,
+            src: s.src || undefined,
+            type: s.type || undefined,
+            async: s.async || undefined,
+            defer: s.defer || undefined,
+            inlineLength: s.src ? undefined : (s.textContent || "").length,
+          })),
+        };
+      });
+      return maskDeep(res);
+    }
+
+    case "search_scripts": {
+      const tab = await resolveTab(params.tabId);
+      const query = (params.query || "").trim();
+      if (!query) throw new Error("search_scripts requires a non-empty query");
+      const maxMatches = Math.min(50, Math.max(1, Number(params.maxMatches) || 20));
+      const includeExternal = params.includeExternal !== false;
+
+      const scriptMeta = await runInTab(
+        tab.id,
+        (q, maxM) => {
+          const needle = q.toLowerCase();
+          const scripts = Array.from(document.querySelectorAll("script"));
+          const inlineMatches = [];
+          const externalUrls = [];
+
+          scripts.forEach((s, idx) => {
+            if (s.src) {
+              externalUrls.push(s.src);
+              return;
+            }
+            const code = s.textContent || "";
+            const low = code.toLowerCase();
+            let pos = 0;
+            while (inlineMatches.length < maxM) {
+              const hit = low.indexOf(needle, pos);
+              if (hit === -1) break;
+              const start = Math.max(0, hit - 60);
+              const end = Math.min(code.length, hit + q.length + 100);
+              inlineMatches.push({
+                source: `inline#${idx}`,
+                offset: hit,
+                snippet: code.slice(start, end).replace(/\s+/g, " ").trim(),
+              });
+              pos = hit + q.length;
+            }
+          });
+
+          return { inlineMatches, externalUrls };
+        },
+        [query, maxMatches]
+      );
+
+      const matches = [...(scriptMeta.inlineMatches || [])];
+      if (includeExternal && matches.length < maxMatches && Array.isArray(scriptMeta.externalUrls)) {
+        const needle = query.toLowerCase();
+        for (const srcUrl of scriptMeta.externalUrls.slice(0, 25)) {
+          if (matches.length >= maxMatches) break;
+          if (isDomainBlocked(srcUrl)) continue;
+          try {
+            const resp = await fetch(srcUrl);
+            if (!resp.ok) continue;
+            const code = await resp.text();
+            const low = code.toLowerCase();
+            let pos = 0;
+            while (matches.length < maxMatches) {
+              const hit = low.indexOf(needle, pos);
+              if (hit === -1) break;
+              const start = Math.max(0, hit - 60);
+              const end = Math.min(code.length, hit + query.length + 100);
+              matches.push({
+                source: srcUrl,
+                offset: hit,
+                snippet: code.slice(start, end).replace(/\s+/g, " ").trim(),
+              });
+              pos = hit + query.length;
+            }
+          } catch {
+            // ignore network/CORS errors on individual external scripts
+          }
+        }
+      }
+
+      return maskDeep({
+        query,
+        count: matches.length,
+        matches,
       });
     }
 
