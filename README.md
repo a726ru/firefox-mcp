@@ -120,3 +120,22 @@ chmod +x install.sh
 npm test
 npm run package-ext
 ```
+
+## Шпаргалка по обновлению
+
+* **Если меняли только `server/` (MCP-сервер):**
+  Ничего подписывать не нужно — просто перезапустите ИИ-клиент (`agy` / Cursor / Claude).
+* **Если меняли `extension/` (само расширение):**
+  1. Поднимите `"version"` в `extension/manifest.json` (например, `1.1.0` → `1.1.1`).
+  2. Подпишите новую версию одной командой (ключи берутся из локального `.env`):
+     ```bash
+     npm run sign-ext
+     ```
+  3. Перетащите новый подписанный `.xpi` из `dist/` в окно Firefox.
+* **Если нужен полный релиз на GitHub:**
+  ```bash
+  git add -A && git commit -m "Release v1.1.1"
+  git tag v1.1.1
+  git push && git push --tags
+  ```
+  GitHub Actions сам прогонит тесты и прикрепит `.xpi` к релизу.
