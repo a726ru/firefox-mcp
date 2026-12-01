@@ -26,6 +26,7 @@ const actionLogs = [];
 
 // Network request ring buffer
 const MAX_NETWORK_LOGS = 300;
+const MAX_BODY_BYTES = 32768;
 const networkLogs = [];
 const pendingRequests = new Map();
 
@@ -36,10 +37,29 @@ function recordNetworkEntry(entry) {
   }
 }
 
+function extractRequestBodyText(reqBody) {
+  if (!reqBody) return undefined;
+  if (reqBody.formData) {
+    return JSON.stringify(reqBody.formData).slice(0, 8192);
+  }
+  if (Array.isArray(reqBody.raw) && reqBody.raw.length > 0) {
+    try {
+      const dec = new TextDecoder("utf-8", { fatal: false });
+      return reqBody.raw
+        .map((part) => (part.bytes ? dec.decode(part.bytes) : ""))
+        .join("")
+        .slice(0, 8192);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 if (browser.webRequest) {
   browser.webRequest.onBeforeRequest.addListener(
     (details) => {
-      pendingRequests.set(details.requestId, {
+      const entry = {
         requestId: details.requestId,
         tabId: details.tabId,
         url: details.url,
@@ -47,9 +67,82 @@ if (browser.webRequest) {
         type: details.type,
         startTime: details.timeStamp,
         timestamp: new Date().toISOString(),
-      });
+        requestBody: extractRequestBodyText(details.requestBody),
+        responseBody: undefined,
+        responseHeaders: undefined,
+      };
+      pendingRequests.set(details.requestId, entry);
+
+      // Passively tee XHR/fetch response bodies in Firefox without altering the stream
+      if (
+        details.type === "xmlhttprequest" &&
+        typeof browser.webRequest.filterResponseData === "function" &&
+        !isDomainBlocked(details.url)
+      ) {
+        try {
+          const filter = browser.webRequest.filterResponseData(details.requestId);
+          const chunks = [];
+          let totalBytes = 0;
+          filter.ondata = (event) => {
+            filter.write(event.data);
+            if (totalBytes < MAX_BODY_BYTES) {
+              const slice = event.data.slice(0, MAX_BODY_BYTES - totalBytes);
+              chunks.push(new Uint8Array(slice));
+              totalBytes += slice.byteLength;
+            }
+          };
+          filter.onstop = () => {
+            filter.disconnect();
+            if (chunks.length > 0) {
+              try {
+                const combined = new Uint8Array(totalBytes);
+                let offset = 0;
+                for (const c of chunks) {
+                  combined.set(c, offset);
+                  offset += c.byteLength;
+                }
+                const text = new TextDecoder("utf-8", { fatal: false }).decode(combined);
+                // Store only printable/text payloads (skip binary blobs)
+                if (!/[\x00-\x08\x0E-\x1F]/.test(text.slice(0, 200))) {
+                  entry.responseBody = text;
+                }
+              } catch {
+                // ignore decode errors
+              }
+            }
+          };
+          filter.onerror = () => {
+            try {
+              filter.disconnect();
+            } catch {
+              // ignore
+            }
+          };
+        } catch {
+          // ignore if filterResponseData is unavailable for this request
+        }
+      }
     },
-    { urls: ["<all_urls>"] }
+    { urls: ["<all_urls>"] },
+    ["requestBody"]
+  );
+
+  browser.webRequest.onHeadersReceived.addListener(
+    (details) => {
+      const pending = pendingRequests.get(details.requestId);
+      if (pending && Array.isArray(details.responseHeaders)) {
+        const hdrs = {};
+        for (const h of details.responseHeaders) {
+          const k = (h.name || "").toLowerCase();
+          if (k === "content-type" || k === "set-cookie" || k === "location" || k === "cache-control") {
+            hdrs[k] = k === "set-cookie" && settings.maskSecrets ? "•••" : h.value;
+          }
+        }
+        pending.responseHeaders = hdrs;
+      }
+    },
+    { urls: ["<all_urls>"] },
+    ["responseHeaders"]
   );
 
   browser.webRequest.onCompleted.addListener(
@@ -65,6 +158,9 @@ if (browser.webRequest) {
         fromCache: details.fromCache,
         timestamp: pending ? pending.timestamp : new Date().toISOString(),
         durationMs: pending ? Math.round(details.timeStamp - pending.startTime) : undefined,
+        requestBody: pending ? pending.requestBody : undefined,
+        responseBody: pending ? pending.responseBody : undefined,
+        responseHeaders: pending ? pending.responseHeaders : undefined,
       });
     },
     { urls: ["<all_urls>"] }
@@ -82,6 +178,7 @@ if (browser.webRequest) {
         error: details.error,
         timestamp: pending ? pending.timestamp : new Date().toISOString(),
         durationMs: pending ? Math.round(details.timeStamp - pending.startTime) : undefined,
+        requestBody: pending ? pending.requestBody : undefined,
       });
     },
     { urls: ["<all_urls>"] }
@@ -1337,6 +1434,8 @@ async function handleAction(action, params) {
 
     case "get_network_requests": {
       const limit = params.limit || 50;
+      const includeBodies = Boolean(params.includeBodies);
+      const includeHeaders = Boolean(params.includeHeaders);
       let items = networkLogs;
       if (typeof params.tabId === "number") {
         items = items.filter((r) => r.tabId === params.tabId);
@@ -1345,11 +1444,35 @@ async function handleAction(action, params) {
         const needle = params.urlFilter.toLowerCase();
         items = items.filter((r) => r.url.toLowerCase().includes(needle));
       }
-      const sliced = items.slice(-limit);
+      if (params.typeFilter) {
+        const tf = params.typeFilter.toLowerCase();
+        items = items.filter((r) => (r.type || "").toLowerCase() === tf);
+      }
+      const sliced = items.slice(-limit).map((r) => {
+        const out = {
+          tabId: r.tabId,
+          url: r.url,
+          method: r.method,
+          type: r.type,
+          statusCode: r.statusCode,
+          fromCache: r.fromCache,
+          error: r.error,
+          timestamp: r.timestamp,
+          durationMs: r.durationMs,
+        };
+        if (includeHeaders && r.responseHeaders) {
+          out.responseHeaders = r.responseHeaders;
+        }
+        if (includeBodies) {
+          if (r.requestBody) out.requestBody = r.requestBody;
+          if (r.responseBody) out.responseBody = r.responseBody;
+        }
+        return out;
+      });
       if (params.clear) {
         networkLogs.length = 0;
       }
-      return { count: sliced.length, requests: sliced };
+      return maskDeep({ count: sliced.length, requests: sliced });
     }
 
     case "get_cookies": {
@@ -1871,6 +1994,71 @@ async function handleAction(action, params) {
         title: finalTab.title,
         stepsExecuted: stepResults.length,
         results: stepResults,
+      });
+    }
+
+    case "search_browser": {
+      const query = (params.query || "").trim();
+      if (!query) throw new Error("search_browser requires a non-empty query");
+      const needle = query.toLowerCase();
+      const maxResults = params.maxResults || 20;
+      const searchTabContent = params.searchTabContent !== false;
+
+      // 1. Search open tabs (title, url, and optionally page innerText)
+      const allTabs = await browser.tabs.query({});
+      const tabMatches = [];
+      for (const t of allTabs) {
+        if (isDomainBlocked(t.url)) continue;
+        const titleHit = (t.title || "").toLowerCase().includes(needle);
+        const urlHit = (t.url || "").toLowerCase().includes(needle);
+        let snippet;
+        if (searchTabContent && t.url && /^https?:/.test(t.url)) {
+          try {
+            const hit = await runInTab(
+              t.id,
+              (q) => {
+                const txt = (document.body && document.body.innerText) || "";
+                const idx = txt.toLowerCase().indexOf(q);
+                if (idx === -1) return null;
+                const start = Math.max(0, idx - 60);
+                const end = Math.min(txt.length, idx + q.length + 120);
+                return txt.slice(start, end).replace(/\s+/g, " ").trim();
+              },
+              [needle]
+            );
+            if (hit) snippet = hit;
+          } catch {
+            // ignore tabs where content script cannot run
+          }
+        }
+        if (titleHit || urlHit || snippet) {
+          tabMatches.push({
+            tabId: t.id,
+            active: t.active,
+            title: t.title,
+            url: t.url,
+            snippet,
+          });
+        }
+      }
+
+      // 2. Search history & bookmarks
+      const historyItems = await browser.history.search({ text: query, maxResults });
+      const bookmarkItems = await browser.bookmarks.search({ query });
+
+      return maskDeep({
+        query,
+        tabs: tabMatches.slice(0, maxResults),
+        history: historyItems.map((h) => ({
+          url: h.url,
+          title: h.title,
+          lastVisitTime: h.lastVisitTime,
+          visitCount: h.visitCount,
+        })),
+        bookmarks: bookmarkItems.slice(0, maxResults).map((b) => ({
+          title: b.title,
+          url: b.url,
+        })),
       });
     }
 

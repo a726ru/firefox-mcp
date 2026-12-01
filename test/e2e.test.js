@@ -60,6 +60,7 @@ test("MCP server + WebSocket bridge end-to-end", async (t) => {
     "reload",
     "resize_window",
     "scroll_page",
+    "search_browser",
     "select_option",
     "set_cookie",
     "set_human_mode",

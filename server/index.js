@@ -485,15 +485,61 @@ server.tool(
 
 server.tool(
   "get_network_requests",
-  "Read recent network requests captured by the extension, optionally filtered by tabId or URL substring.",
+  "Read recent network requests captured by the extension (optionally including headers, request/response bodies, or exporting to a JSON file).",
   {
     limit: z.number().int().min(1).max(500).optional().default(50).describe("Maximum number of requests to return"),
     urlFilter: z.string().optional().describe("Optional case-insensitive URL substring filter"),
+    typeFilter: z
+      .string()
+      .optional()
+      .describe("Optional resource type filter (e.g. 'xmlhttprequest', 'websocket', 'main_frame', 'script')"),
+    includeHeaders: z.boolean().optional().default(false).describe("Include captured response headers"),
+    includeBodies: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe("Include captured requestBody and XHR/fetch responseBody (up to 32 KB)"),
+    saveToFile: z
+      .string()
+      .optional()
+      .describe("Optional local file path to export the full captured JSON instead of returning all payloads in chat"),
     clear: z.boolean().optional().default(false).describe("Clear captured network logs after reading"),
     tabId: z.number().int().optional().describe("Optional tabId to filter requests by"),
   },
-  async ({ limit, urlFilter, clear, tabId }) =>
-    runAction("get_network_requests", { limit, urlFilter, clear, tabId })
+  async ({ limit, urlFilter, typeFilter, includeHeaders, includeBodies, saveToFile, clear, tabId }) => {
+    try {
+      const result = await bridge.request(
+        "get_network_requests",
+        { limit, urlFilter, typeFilter, includeHeaders, includeBodies, clear, tabId },
+        15000
+      );
+      if (saveToFile) {
+        await fs.mkdir(path.dirname(saveToFile), { recursive: true });
+        await fs.writeFile(saveToFile, JSON.stringify(result, null, 2), "utf8");
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ savedTo: saveToFile, count: result.count }, null, 2),
+            },
+          ],
+        };
+      }
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `Error (get_network_requests): ${err instanceof Error ? err.message : String(err)}`,
+          },
+        ],
+      };
+    }
+  }
 );
 
 server.tool(
@@ -885,6 +931,22 @@ server.tool(
   },
   async ({ tabId, newTabUrl, background, steps }) =>
     runAction("browser_scenario", { tabId, newTabUrl, background, steps }, 60000)
+);
+
+server.tool(
+  "search_browser",
+  "Search across all open tabs (title, URL, and page text), browser history, and bookmarks in a single call.",
+  {
+    query: z.string().min(1).describe("Case-insensitive search query"),
+    maxResults: z.number().int().min(1).max(100).optional().default(20).describe("Maximum entries per section"),
+    searchTabContent: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe("Also search inside the readable text of open tabs"),
+  },
+  async ({ query, maxResults, searchTabContent }) =>
+    runAction("search_browser", { query, maxResults, searchTabContent }, 20000)
 );
 
 async function main() {
