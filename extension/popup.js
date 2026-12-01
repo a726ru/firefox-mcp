@@ -6,6 +6,9 @@ const allowInteraction = document.getElementById("allowInteraction");
 const allowJs = document.getElementById("allowJs");
 const humanMode = document.getElementById("humanMode");
 const showCursor = document.getElementById("showCursor");
+const maskSecrets = document.getElementById("maskSecrets");
+const blockedDomainsInput = document.getElementById("blockedDomainsInput");
+const saveDomainsBtn = document.getElementById("saveDomainsBtn");
 const logsEl = document.getElementById("logs");
 
 function render(state) {
@@ -17,6 +20,10 @@ function render(state) {
   allowJs.checked = Boolean(state.settings.allowJs);
   humanMode.checked = Boolean(state.settings.humanMode);
   showCursor.checked = state.settings.showCursor !== false;
+  maskSecrets.checked = state.settings.maskSecrets !== false;
+  if (document.activeElement !== blockedDomainsInput && Array.isArray(state.settings.blockedDomains)) {
+    blockedDomainsInput.value = state.settings.blockedDomains.join(", ");
+  }
 
   if (!state.logs || state.logs.length === 0) {
     logsEl.textContent = "Пока нет активности.";
@@ -90,6 +97,25 @@ showCursor.addEventListener("change", async () => {
     type: "update_settings",
     settings: { showCursor: showCursor.checked },
   });
+});
+
+maskSecrets.addEventListener("change", async () => {
+  await browser.runtime.sendMessage({
+    type: "update_settings",
+    settings: { maskSecrets: maskSecrets.checked },
+  });
+});
+
+saveDomainsBtn.addEventListener("click", async () => {
+  const list = blockedDomainsInput.value
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  await browser.runtime.sendMessage({
+    type: "update_settings",
+    settings: { blockedDomains: list },
+  });
+  refresh();
 });
 
 refresh();

@@ -27,6 +27,7 @@ test("MCP server + WebSocket bridge end-to-end", async (t) => {
   const { tools } = await client.listTools();
   const names = tools.map((tool) => tool.name).sort();
   assert.deepEqual(names, [
+    "browser_scenario",
     "click_at",
     "click_element",
     "close_tab",

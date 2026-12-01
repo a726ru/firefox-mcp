@@ -203,9 +203,14 @@ server.tool(
 
 server.tool(
   "get_page_content",
-  "Extract readable text, metadata, and interactive elements (buttons, inputs, links with CSS selectors) from the current or specified tab.",
+  "Extract readable text (or clean Markdown), metadata, and interactive elements (buttons, inputs, links with CSS selectors) from the current or specified tab.",
   {
     tabId: z.number().int().optional().describe("Optional tabId; defaults to the active tab"),
+    format: z
+      .enum(["text", "markdown"])
+      .optional()
+      .default("text")
+      .describe("Output format: 'text' (innerText) or 'markdown' (clean main-content Markdown)"),
     includeElements: z
       .boolean()
       .optional()
@@ -220,8 +225,8 @@ server.tool(
       .default(20000)
       .describe("Maximum number of characters of page text to return"),
   },
-  async ({ tabId, includeElements, maxTextLength }) =>
-    runAction("get_page_content", { tabId, includeElements, maxTextLength })
+  async ({ tabId, format, includeElements, maxTextLength }) =>
+    runAction("get_page_content", { tabId, format, includeElements, maxTextLength })
 );
 
 server.tool(
@@ -831,6 +836,55 @@ server.tool(
       await Promise.all(tmpFiles.map((f) => fs.unlink(f).catch(() => {})));
     }
   }
+);
+
+server.tool(
+  "browser_scenario",
+  "Execute a multi-step browser automation scenario in one MCP call (navigate, click, fill, select, press_key, scroll, wait, extract_markdown, extract_js) without intermediate LLM round-trips.",
+  {
+    tabId: z.number().int().optional().describe("Optional existing tabId"),
+    newTabUrl: z.string().url().optional().describe("Optional URL to open in a new tab if tabId is omitted"),
+    background: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe("When opening newTabUrl, run in background without stealing focus (default true)"),
+    steps: z
+      .array(
+        z.object({
+          action: z.enum([
+            "navigate",
+            "click",
+            "fill",
+            "select",
+            "press_key",
+            "scroll",
+            "wait",
+            "extract_markdown",
+            "extract_js",
+          ]),
+          selector: z.string().optional(),
+          url: z.string().url().optional(),
+          value: z.string().optional(),
+          label: z.string().optional(),
+          index: z.number().int().optional(),
+          submit: z.boolean().optional(),
+          key: z.string().optional(),
+          modifiers: z.array(z.enum(["Control", "Shift", "Alt", "Meta"])).optional(),
+          direction: z.enum(["down", "up", "top", "bottom"]).optional(),
+          pixels: z.number().int().optional(),
+          state: z.enum(["visible", "hidden", "attached"]).optional(),
+          timeoutMs: z.number().int().optional(),
+          maxLength: z.number().int().optional(),
+          code: z.string().optional(),
+        })
+      )
+      .min(1)
+      .max(30)
+      .describe("Ordered list of scenario steps"),
+  },
+  async ({ tabId, newTabUrl, background, steps }) =>
+    runAction("browser_scenario", { tabId, newTabUrl, background, steps }, 60000)
 );
 
 async function main() {

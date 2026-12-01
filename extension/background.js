@@ -4,6 +4,18 @@ const DEFAULT_SETTINGS = {
   allowJs: true,
   humanMode: false,
   showCursor: true,
+  maskSecrets: true,
+  blockedDomains: [
+    "online.sberbank.ru",
+    "id.tbank.ru",
+    "tbank.ru",
+    "vtb.ru",
+    "alfabank.ru",
+    "gosuslugi.ru",
+    "mail.google.com",
+    "mail.yandex.ru",
+    "e.mail.ru",
+  ],
 };
 
 let settings = { ...DEFAULT_SETTINGS };
@@ -190,15 +202,66 @@ function requireInteraction() {
   }
 }
 
-async function resolveTab(tabId) {
-  if (typeof tabId === "number") {
-    return await browser.tabs.get(tabId);
+function isDomainBlocked(url) {
+  if (!url || !Array.isArray(settings.blockedDomains) || settings.blockedDomains.length === 0) {
+    return null;
   }
-  const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-  if (!tabs.length) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    for (const raw of settings.blockedDomains) {
+      const dom = String(raw || "").trim().toLowerCase();
+      if (!dom) continue;
+      if (host === dom || host.endsWith(`.${dom}`)) {
+        return host;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function assertDomainAllowed(url) {
+  const blocked = isDomainBlocked(url);
+  if (blocked) {
+    throw new Error(`Access blocked by privacy policy for domain: ${blocked}`);
+  }
+}
+
+function maskSecretsInText(str) {
+  if (!settings.maskSecrets || typeof str !== "string" || !str) return str;
+  return str
+    .replace(/\b(sk-[A-Za-z0-9_-]{16,})\b/g, "sk-•••")
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,})\b/g, "gh_•••")
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._-]{16,}\b/gi, "$1•••")
+    .replace(/\b(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g, "jwt_•••")
+    .replace(/\b(AKIA[0-9A-Z]{16})\b/g, "AKIA•••");
+}
+
+function maskDeep(val) {
+  if (!settings.maskSecrets) return val;
+  if (typeof val === "string") return maskSecretsInText(val);
+  if (Array.isArray(val)) return val.map(maskDeep);
+  if (val && typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = maskDeep(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+async function resolveTab(tabId) {
+  const tab =
+    typeof tabId === "number"
+      ? await browser.tabs.get(tabId)
+      : (await browser.tabs.query({ active: true, currentWindow: true }))[0];
+  if (!tab) {
     throw new Error("No active tab found");
   }
-  return tabs[0];
+  assertDomainAllowed(tab.url);
+  return tab;
 }
 
 function waitForTabComplete(tabId, timeoutMs = 25000) {
@@ -460,6 +523,7 @@ async function handleAction(action, params) {
     }
 
     case "open_tab": {
+      assertDomainAllowed(params.url);
       const tab = await browser.tabs.create({
         url: params.url,
         active: params.active !== false,
@@ -475,6 +539,7 @@ async function handleAction(action, params) {
     }
 
     case "navigate": {
+      assertDomainAllowed(params.url);
       const tab = await resolveTab(params.tabId);
       const waitPromise = waitForTabComplete(tab.id);
       await browser.tabs.update(tab.id, { url: params.url });
@@ -514,12 +579,60 @@ async function handleAction(action, params) {
       const tab = await resolveTab(params.tabId);
       const includeElements = params.includeElements !== false;
       const maxTextLength = params.maxTextLength || 20000;
+      const format = params.format === "markdown" ? "markdown" : "text";
+      const doMask = settings.maskSecrets !== false;
 
-      return await runInTab(
+      const res = await runInTab(
         tab.id,
-        (incEl, maxLen, helperSource) => {
+        (incEl, maxLen, fmt, maskInputs, helperSource) => {
           const { getCssSelector, isVisible } = new Function(`return (${helperSource})()`)();
-          const rawText = (document.body && document.body.innerText) || "";
+
+          function extractMarkdown() {
+            const root =
+              document.querySelector("main, article, [role='main']") || document.body;
+            if (!root) return "";
+            const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "SVG", "NAV", "FOOTER", "ASIDE"]);
+            const lines = [];
+            const walk = (node) => {
+              if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
+              if (skipTags.has(node.tagName) || node.getAttribute("aria-hidden") === "true") return;
+              const tag = node.tagName;
+              if (/^H[1-4]$/.test(tag)) {
+                const t = (node.innerText || "").replace(/\s+/g, " ").trim();
+                if (t) lines.push(`${"#".repeat(Number(tag[1]))} ${t}`);
+                return;
+              }
+              if (tag === "LI") {
+                const t = (node.innerText || "").replace(/\s+/g, " ").trim();
+                if (t) lines.push(`- ${t}`);
+                return;
+              }
+              if (tag === "PRE" || tag === "CODE") {
+                const t = (node.innerText || "").trim();
+                if (t && tag === "PRE") {
+                  lines.push("```\n" + t + "\n```");
+                  return;
+                }
+              }
+              if (tag === "P" || tag === "BLOCKQUOTE") {
+                const t = (node.innerText || "").replace(/\s+/g, " ").trim();
+                if (t) lines.push(t);
+                return;
+              }
+              if (tag === "A" && node.href) {
+                const t = (node.innerText || "").replace(/\s+/g, " ").trim();
+                if (t) lines.push(`[${t}](${node.href})`);
+                return;
+              }
+              for (const child of node.children) {
+                walk(child);
+              }
+            };
+            walk(root);
+            return lines.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
+          }
+
+          const rawText = fmt === "markdown" ? extractMarkdown() : ((document.body && document.body.innerText) || "");
           const text = rawText.slice(0, maxLen);
 
           let elements = [];
@@ -531,18 +644,22 @@ async function handleAction(action, params) {
               if (!isVisible(el)) continue;
               if (elements.length >= 150) break;
               const tag = el.tagName.toLowerCase();
+              const inputType = (el.getAttribute("type") || "").toLowerCase();
+              const autoComplete = (el.getAttribute("autocomplete") || "").toLowerCase();
+              const isSensitive =
+                inputType === "password" ||
+                /one-time-code|cc-number|cc-csc|current-password|new-password/.test(autoComplete);
               const rect = el.getBoundingClientRect();
-              const labelText = (
-                el.innerText ||
-                el.value ||
-                el.getAttribute("aria-label") ||
-                el.getAttribute("placeholder") ||
-                el.getAttribute("title") ||
-                ""
-              )
-                .replace(/\s+/g, " ")
-                .trim()
-                .slice(0, 100);
+              const rawLabel =
+                maskInputs && isSensitive && el.value
+                  ? "•••"
+                  : el.innerText ||
+                    el.value ||
+                    el.getAttribute("aria-label") ||
+                    el.getAttribute("placeholder") ||
+                    el.getAttribute("title") ||
+                    "";
+              const labelText = rawLabel.replace(/\s+/g, " ").trim().slice(0, 100);
 
               elements.push({
                 tag,
@@ -566,6 +683,7 @@ async function handleAction(action, params) {
           return {
             title: document.title,
             url: window.location.href,
+            format: fmt,
             viewport: {
               width: window.innerWidth,
               height: window.innerHeight,
@@ -581,8 +699,9 @@ async function handleAction(action, params) {
             elements,
           };
         },
-        [includeElements, maxTextLength, pageDomHelpers.toString()]
+        [includeElements, maxTextLength, format, doMask, pageDomHelpers.toString()]
       );
+      return maskDeep(res);
     }
 
     case "find_elements": {
@@ -1650,6 +1769,109 @@ async function handleAction(action, params) {
         },
         [params.selector, durationMs, label, humanDomHelpers.toString()]
       );
+    }
+
+    case "browser_scenario": {
+      const steps = Array.isArray(params.steps) ? params.steps : [];
+      if (!steps.length) {
+        throw new Error("browser_scenario requires at least one step");
+      }
+      let activeTabId = params.tabId;
+      if (typeof activeTabId !== "number" && params.newTabUrl) {
+        assertDomainAllowed(params.newTabUrl);
+        const created = await handleAction("open_tab", {
+          url: params.newTabUrl,
+          active: params.background !== true,
+        });
+        activeTabId = created.tabId;
+      } else {
+        const t = await resolveTab(activeTabId);
+        activeTabId = t.id;
+      }
+
+      const stepResults = [];
+      for (let i = 0; i < steps.length; i++) {
+        const s = steps[i];
+        const act = s.action;
+        if (act === "navigate") {
+          assertDomainAllowed(s.url);
+          const r = await handleAction("navigate", { url: s.url, tabId: activeTabId });
+          stepResults.push({ step: i + 1, action: act, url: r.url, title: r.title });
+        } else if (act === "click") {
+          const r = await handleAction("click_element", { selector: s.selector, tabId: activeTabId });
+          stepResults.push({ step: i + 1, action: act, ...r });
+        } else if (act === "fill") {
+          const r = await handleAction("fill_input", {
+            selector: s.selector,
+            value: s.value || "",
+            submit: Boolean(s.submit),
+            tabId: activeTabId,
+          });
+          stepResults.push({ step: i + 1, action: act, ...r });
+        } else if (act === "select") {
+          const r = await handleAction("select_option", {
+            selector: s.selector,
+            value: s.value,
+            label: s.label,
+            index: s.index,
+            tabId: activeTabId,
+          });
+          stepResults.push({ step: i + 1, action: act, ...r });
+        } else if (act === "press_key") {
+          const r = await handleAction("press_key", {
+            key: s.key,
+            modifiers: s.modifiers || [],
+            selector: s.selector,
+            tabId: activeTabId,
+          });
+          stepResults.push({ step: i + 1, action: act, ...r });
+        } else if (act === "scroll") {
+          const r = await handleAction("scroll_page", {
+            direction: s.direction || "down",
+            pixels: s.pixels || 600,
+            selector: s.selector,
+            tabId: activeTabId,
+          });
+          stepResults.push({ step: i + 1, action: act, ...r });
+        } else if (act === "wait") {
+          if (s.selector) {
+            const r = await handleAction("wait_for_selector", {
+              selector: s.selector,
+              state: s.state || "visible",
+              timeoutMs: s.timeoutMs || 10000,
+              tabId: activeTabId,
+            });
+            stepResults.push({ step: i + 1, action: act, ...r });
+          } else {
+            const ms = Math.min(15000, Math.max(50, Number(s.timeoutMs) || 500));
+            await new Promise((r) => setTimeout(r, ms));
+            stepResults.push({ step: i + 1, action: act, waitedMs: ms });
+          }
+        } else if (act === "extract_markdown") {
+          const r = await handleAction("get_page_content", {
+            tabId: activeTabId,
+            format: "markdown",
+            includeElements: false,
+            maxTextLength: s.maxLength || 15000,
+          });
+          stepResults.push({ step: i + 1, action: act, title: r.title, url: r.url, markdown: r.text });
+        } else if (act === "extract_js") {
+          const r = await handleAction("execute_js", { code: s.code, tabId: activeTabId });
+          stepResults.push({ step: i + 1, action: act, result: maskDeep(r.result) });
+        } else {
+          throw new Error(`Unsupported scenario step action: ${act}`);
+        }
+      }
+
+      const finalTab = await browser.tabs.get(activeTabId);
+      return maskDeep({
+        ok: true,
+        tabId: activeTabId,
+        url: finalTab.url,
+        title: finalTab.title,
+        stepsExecuted: stepResults.length,
+        results: stepResults,
+      });
     }
 
     default:
