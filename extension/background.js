@@ -1517,6 +1517,141 @@ async function handleAction(action, params) {
       return { humanMode: settings.humanMode, showCursor: settings.showCursor };
     }
 
+    case "show_caption": {
+      const tab = await resolveTab(params.tabId);
+      const text = typeof params.text === "string" ? params.text : "";
+      return await runInTab(
+        tab.id,
+        (captionText) => {
+          let el = document.getElementById("__firefox_mcp_caption");
+          if (!captionText) {
+            if (el) el.style.opacity = "0";
+            return { visible: false };
+          }
+          if (!el && document.body) {
+            el = document.createElement("div");
+            el.id = "__firefox_mcp_caption";
+            el.style.cssText = [
+              "position:fixed",
+              "left:50%",
+              "bottom:28px",
+              "transform:translateX(-50%)",
+              "max-width:72vw",
+              "padding:12px 20px",
+              "border-radius:12px",
+              "background:rgba(15,23,42,0.92)",
+              "color:#f8fafc",
+              "border:1px solid rgba(124,58,237,0.7)",
+              "box-shadow:0 10px 30px rgba(0,0,0,0.45)",
+              "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif",
+              "font-size:16px",
+              "line-height:1.45",
+              "text-align:center",
+              "pointer-events:none",
+              "z-index:2147483647",
+              "transition:opacity 0.25s ease",
+              "opacity:0",
+            ].join(";");
+            document.body.appendChild(el);
+          }
+          if (el) {
+            el.textContent = captionText;
+            el.style.opacity = "1";
+          }
+          return { visible: true, length: captionText.length };
+        },
+        [text]
+      );
+    }
+
+    case "highlight_element": {
+      const tab = await resolveTab(params.tabId);
+      const durationMs = params.durationMs || 2500;
+      const label = params.label || "";
+      return await runInTab(
+        tab.id,
+        async (selector, durMs, badgeText, helperSrc) => {
+          const el = document.querySelector(selector);
+          if (!el) {
+            throw new Error(`Element not found for selector: ${selector}`);
+          }
+          const { sleep, bezierMove } = new Function(`return (${helperSrc})()`)();
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          await sleep(280);
+
+          const rect = el.getBoundingClientRect();
+          const pad = 6;
+          const left = Math.max(2, Math.round(rect.left - pad));
+          const top = Math.max(2, Math.round(rect.top - pad));
+          const width = Math.max(12, Math.round(rect.width + pad * 2));
+          const height = Math.max(12, Math.round(rect.height + pad * 2));
+
+          // Remove any previous highlight box
+          const oldBox = document.getElementById("__firefox_mcp_highlight");
+          if (oldBox) oldBox.remove();
+
+          const box = document.createElement("div");
+          box.id = "__firefox_mcp_highlight";
+          box.style.cssText = [
+            "position:fixed",
+            `left:${left}px`,
+            `top:${top}px`,
+            `width:${width}px`,
+            `height:${height}px`,
+            "border:3px solid #7c3aed",
+            "border-radius:10px",
+            "background:rgba(124,58,237,0.08)",
+            "box-shadow:0 0 20px rgba(124,58,237,0.65)",
+            "pointer-events:none",
+            "z-index:2147483646",
+            "transition:opacity 0.3s ease",
+            "opacity:1",
+          ].join(";");
+
+          if (badgeText) {
+            const tag = document.createElement("div");
+            tag.textContent = badgeText;
+            tag.style.cssText = [
+              "position:absolute",
+              "left:0",
+              "top:-26px",
+              "padding:2px 8px",
+              "border-radius:6px",
+              "background:#7c3aed",
+              "color:#ffffff",
+              "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif",
+              "font-size:12px",
+              "font-weight:600",
+              "white-space:nowrap",
+            ].join(";");
+            box.appendChild(tag);
+          }
+
+          document.body.appendChild(box);
+
+          // Trace around the perimeter like a teacher's pointer
+          const corners = [
+            [left, top],
+            [left + width, top],
+            [left + width, top + height],
+            [left, top + height],
+            [left + Math.round(width / 2), top + Math.round(height / 2)],
+          ];
+          for (const [cx, cy] of corners) {
+            await bezierMove(cx, cy, true);
+          }
+
+          setTimeout(() => {
+            box.style.opacity = "0";
+            setTimeout(() => box.remove(), 320);
+          }, durMs);
+
+          return { highlighted: selector, rect: { left, top, width, height }, durationMs: durMs };
+        },
+        [params.selector, durationMs, label, humanDomHelpers.toString()]
+      );
+    }
+
     default:
       throw new Error(`Unknown action: ${action}`);
   }

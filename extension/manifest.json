@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "MCP Browser Bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Connects your browser to any AI client via a local Model Context Protocol (MCP) server.",
   "icons": {
     "48": "icon.svg",

@@ -1,10 +1,18 @@
 #!/usr/bin/env node
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { ExtensionBridge } from "./bridge.js";
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, "..");
 
 function parsePort(argv) {
   const portFlagIdx = argv.indexOf("--port");
@@ -563,6 +571,26 @@ server.tool(
 );
 
 server.tool(
+  "highlight_element",
+  "Smoothly scroll to an element, trace around it with the visual cursor like a teacher's pointer, and highlight it with a glowing frame.",
+  {
+    selector: z.string().min(1).describe("CSS selector of the element to highlight"),
+    label: z.string().optional().describe("Optional short label shown above the highlight frame"),
+    durationMs: z
+      .number()
+      .int()
+      .min(300)
+      .max(15000)
+      .optional()
+      .default(3000)
+      .describe("How long the highlight frame stays visible in ms"),
+    tabId: z.number().int().optional().describe("Optional tabId; defaults to the active tab"),
+  },
+  async ({ selector, label, durationMs, tabId }) =>
+    runAction("highlight_element", { selector, label, durationMs, tabId }, 15000)
+);
+
+server.tool(
   "set_human_mode",
   "Enable or disable human-like behavior mode (Bezier mouse curves, randomized click offsets, natural typing cadence, smooth scrolling).",
   {
@@ -570,6 +598,58 @@ server.tool(
     showCursor: z.boolean().optional().describe("Optional: show visual cursor highlight and click ripple on page"),
   },
   async ({ enabled, showCursor }) => runAction("set_human_mode", { enabled, showCursor })
+);
+
+server.tool(
+  "speak",
+  "Speak a voiceover narration aloud (using local Silero neural TTS) and optionally display on-screen subtitles in the active Firefox tab.",
+  {
+    text: z.string().min(1).describe("Text to speak aloud"),
+    voice: z
+      .enum(["xenia", "baya", "kseniya", "aidar", "eugene"])
+      .optional()
+      .default("xenia")
+      .describe("Silero Russian speaker voice"),
+    showCaption: z.boolean().optional().default(true).describe("Show floating subtitle banner on the page while speaking"),
+    tabId: z.number().int().optional().describe("Optional tabId for the subtitle banner"),
+  },
+  async ({ text, voice, showCaption, tabId }) => {
+    const showCap = async (captionText) => {
+      if (!showCaption || !bridge.isConnected()) return;
+      await bridge.request("show_caption", { text: captionText, tabId }, 5000).catch(() => {});
+    };
+
+    const tmpFile = path.join(os.tmpdir(), `firefox-mcp-tts-${Date.now()}-${Math.random().toString(36).slice(2)}.wav`);
+    const pythonBin = process.env.FIREFOX_MCP_TTS_PYTHON || "/home/pc/translator-venv/bin/python";
+    const sileroScript = path.join(ROOT_DIR, "scripts", "silero_speak.py");
+
+    try {
+      await showCap(text);
+      let engine = "silero";
+      try {
+        await execFileAsync(pythonBin, [sileroScript, tmpFile, text, voice], { timeout: 30000 });
+        try {
+          await execFileAsync("mpv", ["--no-video", "--really-quiet", tmpFile], { timeout: 60000 });
+        } catch {
+          await execFileAsync("aplay", ["-q", tmpFile], { timeout: 60000 });
+        }
+      } catch {
+        engine = "spd-say";
+        await execFileAsync("spd-say", ["-w", "-l", "ru", text], { timeout: 60000 });
+      }
+      return {
+        content: [{ type: "text", text: JSON.stringify({ spoken: true, engine, voice, text }, null, 2) }],
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Error (speak): ${err instanceof Error ? err.message : String(err)}` }],
+      };
+    } finally {
+      await showCap("");
+      await fs.unlink(tmpFile).catch(() => {});
+    }
+  }
 );
 
 async function main() {
