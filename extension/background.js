@@ -1,5 +1,20 @@
+// v1.6: удалённый режим — сервер на VPS (wss://…/fxbridge/ws) и токен; пусто — как раньше, ws://127.0.0.1:port.
+// В удалённом режиме кабинеты продавцов закрыты всегда (HARD_BLOCK), а allowOnly ограничивает сайты.
+const HARD_BLOCK = [
+  "seller.wildberries.ru",
+  "seller-auth.wildberries.ru",
+  "seller-services.wildberries.ru",
+  "seller-weekly-report.wildberries.ru",
+  "seller.ozon.ru",
+  "partner.market.yandex.ru",
+  "pro.avito.ru",
+];
 const DEFAULT_SETTINGS = {
   port: 8765,
+  serverUrl: "",
+  token: "",
+  label: "",
+  allowOnly: [],
   allowInteraction: true,
   allowJs: true,
   humanMode: false,
@@ -240,7 +255,13 @@ function connect() {
     socket = null;
   }
 
-  const url = `ws://127.0.0.1:${settings.port}`;
+  const remote = String(settings.serverUrl || "").trim();
+  if (remote && !/^wss:\/\//i.test(remote)) {
+    addLog("connect", "error", "Адрес сервера должен начинаться с wss://");
+    updateBadge(false);
+    return;
+  }
+  const url = remote || `ws://127.0.0.1:${settings.port}`;
   try {
     socket = new WebSocket(url);
   } catch {
@@ -250,8 +271,10 @@ function connect() {
   }
 
   socket.onopen = () => {
+    const manifest = browser.runtime.getManifest();
+    socket.send(JSON.stringify({ type: "hello", token: settings.token || "", version: manifest.version, label: settings.label || "" }));
     updateBadge(true);
-    addLog("connect", "ok", url);
+    addLog("connect", "ok", remote ? remote.replace(/\?.*$/, "") : url);
     pingTimer = setInterval(() => {
       if (socket && socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: "ping" }));
@@ -282,7 +305,8 @@ function connect() {
     }
   };
 
-  socket.onclose = () => {
+  socket.onclose = (ev) => {
+    if (ev && ev.code === 4401) addLog("connect", "error", "Сервер не принял токен — проверьте токен в меню");
     updateBadge(false);
     clearTimers();
     scheduleReconnect();
@@ -299,7 +323,29 @@ function requireInteraction() {
   }
 }
 
+function hostMatches(host, list) {
+  for (const raw of list || []) {
+    const dom = String(raw || "").trim().toLowerCase();
+    if (dom && (host === dom || host.endsWith(`.${dom}`))) return true;
+  }
+  return false;
+}
+
 function isDomainBlocked(url) {
+  if (url && settings.serverUrl) {
+    try {
+      const u = new URL(url);
+      const host = u.hostname.toLowerCase();
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        if (hostMatches(host, HARD_BLOCK)) return host;
+        if (Array.isArray(settings.allowOnly) && settings.allowOnly.length && !hostMatches(host, settings.allowOnly)) {
+          return host;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
   if (!url || !Array.isArray(settings.blockedDomains) || settings.blockedDomains.length === 0) {
     return null;
   }

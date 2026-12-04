@@ -96,6 +96,7 @@
       padding: 3px 0;
       border-bottom: 1px solid #334155;
     }
+    .txt { width: 100%; box-sizing: border-box; padding: 5px 6px; margin-bottom: 6px; border-radius: 4px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; font-size: 12px; }
     .log-ok { color: #4ade80; }
     .log-err { color: #f87171; }
   </style>
@@ -107,6 +108,17 @@
       <span id="dot" class="dot"></span>
       <span id="statusText">Отключено</span>
     </div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:600; margin-bottom:6px; font-size:12px;">Удалённый сервер (v1.6)</div>
+    <div style="font-size:11px; color:#94a3b8; margin-bottom:6px;">Пусто — локальный режим (порт ниже). Для сервера на VPS: адрес wss://… и токен.</div>
+    <input id="serverUrlInput" class="txt" type="text" placeholder="wss://cardmp.ru/fxbridge/ws" />
+    <input id="tokenInput" class="txt" type="password" placeholder="Токен расширения" autocomplete="off" />
+    <input id="labelInput" class="txt" type="text" placeholder="Название ПК (видно на сервере)" maxlength="60" />
+    <div style="font-size:11px; color:#94a3b8; margin:4px 0;">Разрешённые сайты (через запятую; пусто — все, кроме заблокированных). Кабинеты продавцов WB, Ozon, Маркета, Авито в удалённом режиме закрыты всегда.</div>
+    <input id="allowOnlyInput" class="txt" type="text" placeholder="wildberries.ru, 1688.com, taobao.com" />
+    <div style="display:flex; justify-content:flex-end; margin-top:6px;"><button id="saveRemoteBtn">Сохранить и подключить</button></div>
   </div>
 
   <div class="card">

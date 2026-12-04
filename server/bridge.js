@@ -1,5 +1,12 @@
 import { WebSocketServer, WebSocket } from "ws";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual, createHash } from "node:crypto";
+
+/** Сравнение токенов за постоянное время (через sha256, чтобы длины совпадали). */
+export function sameToken(a, b) {
+  const ha = createHash("sha256").update(String(a ?? "")).digest();
+  const hb = createHash("sha256").update(String(b ?? "")).digest();
+  return timingSafeEqual(ha, hb);
+}
 
 /**
  * WebSocket bridge between the local MCP server and the Firefox WebExtension.
@@ -9,10 +16,15 @@ export class ExtensionBridge {
    * @param {object} options
    * @param {string} [options.host="127.0.0.1"]
    * @param {number} [options.port=8765]
+   * @param {string} [options.token] — v1.6: удалённый режим. Если задан, расширение обязано первым сообщением прислать
+   *   {type:"hello", token}; без верного токена соединение закрывается (4401), прежнее подключение не вытесняется.
    */
-  constructor({ host = "127.0.0.1", port = 8765 } = {}) {
+  constructor({ host = "127.0.0.1", port = 8765, token = "" } = {}) {
     this.host = host;
     this.port = port;
+    this.token = token || "";
+    /** @type {{version?: string, label?: string, since?: string} | null} */
+    this.clientInfo = null;
     /** @type {WebSocketServer | null} */
     this.wss = null;
     /** @type {WebSocket | null} */
@@ -40,24 +52,33 @@ export class ExtensionBridge {
       });
 
       this.wss.on("connection", (ws) => {
-        if (this.client && this.client.readyState === WebSocket.OPEN) {
-          console.error("[firefox-mcp] Replacing previous extension connection");
-          this.client.close(1000, "Replaced by new connection");
+        ws.authed = !this.token;
+        if (this.token) {
+          ws.authTimer = setTimeout(() => {
+            if (!ws.authed) ws.close(4401, "Auth timeout");
+          }, 5000);
+        } else {
+          this._adopt(ws, null);
         }
 
-        this.client = ws;
-        console.error("[firefox-mcp] Firefox extension connected");
-
         ws.on("message", (raw) => {
-          this._handleMessage(raw.toString("utf8"));
+          const text = raw.toString("utf8");
+          if (!ws.authed) {
+            this._handleHello(ws, text);
+            return;
+          }
+          if (ws !== this.client) return;
+          this._handleMessage(text);
         });
 
         ws.on("close", () => {
+          clearTimeout(ws.authTimer);
           if (this.client === ws) {
             this.client = null;
+            this.clientInfo = null;
+            console.error("[firefox-mcp] Firefox extension disconnected");
+            this._rejectAllPending("Firefox extension disconnected");
           }
-          console.error("[firefox-mcp] Firefox extension disconnected");
-          this._rejectAllPending("Firefox extension disconnected");
         });
 
         ws.on("error", (err) => {
@@ -65,6 +86,40 @@ export class ExtensionBridge {
         });
       });
     });
+  }
+
+  /** Принять расширение как текущее (после проверки токена в удалённом режиме). */
+  _adopt(ws, hello) {
+    if (this.client && this.client !== ws && this.client.readyState === WebSocket.OPEN) {
+      console.error("[firefox-mcp] Replacing previous extension connection");
+      this.client.close(1000, "Replaced by new connection");
+    }
+    this.client = ws;
+    this.clientInfo = {
+      version: hello ? String(hello.version || "").slice(0, 20) : "",
+      label: hello ? String(hello.label || "").slice(0, 60) : "",
+      since: new Date().toISOString(),
+    };
+    console.error(`[firefox-mcp] Firefox extension connected${this.clientInfo.label ? ` (${this.clientInfo.label})` : ""}`);
+  }
+
+  _handleHello(ws, text) {
+    let msg = null;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      // ignore
+    }
+    if (!msg || msg.type !== "hello" || !sameToken(msg.token, this.token)) {
+      console.error("[firefox-mcp] Rejected extension: wrong or missing token");
+      clearTimeout(ws.authTimer);
+      ws.close(4401, "Unauthorized");
+      return;
+    }
+    clearTimeout(ws.authTimer);
+    ws.authed = true;
+    this._adopt(ws, msg);
+    ws.send(JSON.stringify({ type: "welcome" }));
   }
 
   /**
@@ -85,8 +140,10 @@ export class ExtensionBridge {
     if (!this.isConnected()) {
       return Promise.reject(
         new Error(
-          `Firefox extension is not connected on ws://${this.host}:${this.port}. ` +
-            "Open Firefox, ensure the Firefox MCP extension is loaded, and check its popup status."
+          this.token
+            ? "Браузер не подключён к серверу: включите ПК с Firefox и проверьте в меню расширения адрес сервера и токен."
+            : `Firefox extension is not connected on ws://${this.host}:${this.port}. ` +
+              "Open Firefox, ensure the Firefox MCP extension is loaded, and check its popup status."
         )
       );
     }
@@ -121,6 +178,15 @@ export class ExtensionBridge {
       msg = JSON.parse(text);
     } catch {
       console.error("[firefox-mcp] Received invalid JSON from extension");
+      return;
+    }
+
+    if (msg.type === "hello") {
+      // локальный режим без токена: приветствие расширения — только для подписи
+      if (this.clientInfo) {
+        this.clientInfo.version = String(msg.version || "").slice(0, 20);
+        this.clientInfo.label = String(msg.label || "").slice(0, 60);
+      }
       return;
     }
 

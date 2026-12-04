@@ -1,0 +1,22 @@
+# v1.6.0 — firefox-mcp в удалённом режиме: служба на VPS (см. deploy/install-vps.sh)
+[Unit]
+Description=firefox-mcp remote bridge (Firefox on a remote PC via wss://…/fxbridge/ws)
+After=network.target
+
+[Service]
+Type=simple
+User=fxbridge
+Group=fxbridge
+WorkingDirectory=/opt/fxbridge
+EnvironmentFile=/etc/fxbridge.env
+ExecStart=/usr/bin/env node /opt/fxbridge/server/remote.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/fxbridge
+
+[Install]
+WantedBy=multi-user.target

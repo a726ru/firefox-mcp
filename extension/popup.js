@@ -10,10 +10,23 @@ const maskSecrets = document.getElementById("maskSecrets");
 const blockedDomainsInput = document.getElementById("blockedDomainsInput");
 const saveDomainsBtn = document.getElementById("saveDomainsBtn");
 const logsEl = document.getElementById("logs");
+const serverUrlInput = document.getElementById("serverUrlInput");
+const tokenInput = document.getElementById("tokenInput");
+const labelInput = document.getElementById("labelInput");
+const allowOnlyInput = document.getElementById("allowOnlyInput");
+const saveRemoteBtn = document.getElementById("saveRemoteBtn");
+let remoteFilled = false;
 
 function render(state) {
   dot.classList.toggle("connected", state.connected);
-  statusText.textContent = state.connected ? "Подключено" : "Отключено";
+  statusText.textContent = state.connected ? (state.settings.serverUrl ? "Подключено к серверу" : "Подключено") : "Отключено";
+  if (!remoteFilled) {
+    remoteFilled = true;
+    serverUrlInput.value = state.settings.serverUrl || "";
+    tokenInput.value = state.settings.token || "";
+    labelInput.value = state.settings.label || "";
+    allowOnlyInput.value = (state.settings.allowOnly || []).join(", ");
+  }
 
   portInput.value = state.settings.port;
   allowInteraction.checked = Boolean(state.settings.allowInteraction);
@@ -116,6 +129,22 @@ saveDomainsBtn.addEventListener("click", async () => {
     settings: { blockedDomains: list },
   });
   refresh();
+});
+
+saveRemoteBtn.addEventListener("click", async () => {
+  const serverUrl = serverUrlInput.value.trim();
+  if (serverUrl && !/^wss:\/\//i.test(serverUrl)) {
+    serverUrlInput.style.borderColor = "#ef4444";
+    return;
+  }
+  serverUrlInput.style.borderColor = "";
+  const allowOnly = allowOnlyInput.value.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  await browser.runtime.sendMessage({
+    type: "update_settings",
+    settings: { serverUrl, token: tokenInput.value.trim(), label: labelInput.value.trim(), allowOnly },
+    reconnect: true,
+  });
+  setTimeout(refresh, 500);
 });
 
 refresh();
