@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node server/index.js",
     "remote": "node server/remote.js",
-    "test": "node --test test/",
+    "test": "node --test test/*.test.js",
     "package-ext": "bash scripts/package-extension.sh",
     "sign-ext": "bash scripts/sign-extension.sh"
   },
