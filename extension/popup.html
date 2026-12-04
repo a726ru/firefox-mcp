@@ -111,6 +111,14 @@
   </div>
 
   <div class="card">
+    <label style="display:flex; align-items:center; gap:8px; font-weight:600;">
+      <input id="enabledToggle" type="checkbox" checked style="width:18px; height:18px;" />
+      Включено
+    </label>
+    <div style="font-size:11px; color:#94a3b8; margin-top:4px;">Выключено — расширение ни к чему не подключается и ничего не открывает. Это не VPN и не прокси: сайты открываются через обычный интернет этого компьютера.</div>
+  </div>
+
+  <div class="card">
     <div style="font-weight:600; margin-bottom:6px; font-size:12px;">Удалённый сервер (v1.6)</div>
     <div style="font-size:11px; color:#94a3b8; margin-bottom:6px;">Пусто — локальный режим (порт ниже). Для сервера на VPS: адрес wss://… и токен.</div>
     <input id="serverUrlInput" class="txt" type="text" placeholder="wss://cardmp.ru/fxbridge/ws" />

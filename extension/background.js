@@ -1,5 +1,7 @@
 // v1.6: удалённый режим — сервер на VPS (wss://…/fxbridge/ws) и токен; пусто — как раньше, ws://127.0.0.1:port.
 // В удалённом режиме кабинеты продавцов закрыты всегда (HARD_BLOCK), а allowOnly ограничивает сайты.
+// v1.6.1: общий выключатель «Включено» (enabled) — выключено: никаких подключений и попыток переподключения, сайты
+// никто не открывает. Расширение — не VPN и не прокси: трафик страниц идёт через обычный интернет этого ПК.
 const HARD_BLOCK = [
   "seller.wildberries.ru",
   "seller-auth.wildberries.ru",
@@ -10,6 +12,7 @@ const HARD_BLOCK = [
   "pro.avito.ru",
 ];
 const DEFAULT_SETTINGS = {
+  enabled: true,
   port: 8765,
   serverUrl: "",
   token: "",
@@ -213,10 +216,25 @@ function addLog(action, status, detail = "") {
 }
 
 function updateBadge(connected) {
-  browser.browserAction.setBadgeText({ text: connected ? "ON" : "OFF" });
+  const off = settings.enabled === false;
+  browser.browserAction.setBadgeText({ text: off ? "" : connected ? "ON" : "OFF" });
   browser.browserAction.setBadgeBackgroundColor({
     color: connected ? "#16a34a" : "#64748b",
   });
+}
+
+function disconnect() {
+  clearTimers();
+  if (socket) {
+    try {
+      socket.onclose = null;
+      socket.close();
+    } catch {
+      // ignore
+    }
+    socket = null;
+  }
+  updateBadge(false);
 }
 
 async function loadSettings() {
@@ -236,7 +254,7 @@ function clearTimers() {
 }
 
 function scheduleReconnect() {
-  if (reconnectTimer) return;
+  if (reconnectTimer || settings.enabled === false) return;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     connect();
@@ -255,6 +273,10 @@ function connect() {
     socket = null;
   }
 
+  if (settings.enabled === false) {
+    updateBadge(false);
+    return;
+  }
   const remote = String(settings.serverUrl || "").trim();
   if (remote && !/^wss:\/\//i.test(remote)) {
     addLog("connect", "error", "Адрес сервера должен начинаться с wss://");
@@ -2324,7 +2346,11 @@ browser.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "update_settings") {
     settings = { ...settings, ...msg.settings };
     browser.storage.local.set(settings).then(() => {
-      if (msg.reconnect) {
+      if ("enabled" in msg.settings) {
+        addLog("power", "ok", settings.enabled === false ? "выключено" : "включено");
+        if (settings.enabled === false) disconnect();
+        else connect();
+      } else if (msg.reconnect) {
         connect();
       }
       sendResponse({ ok: true, settings });

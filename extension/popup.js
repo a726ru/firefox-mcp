@@ -15,11 +15,14 @@ const tokenInput = document.getElementById("tokenInput");
 const labelInput = document.getElementById("labelInput");
 const allowOnlyInput = document.getElementById("allowOnlyInput");
 const saveRemoteBtn = document.getElementById("saveRemoteBtn");
+const enabledToggle = document.getElementById("enabledToggle");
 let remoteFilled = false;
 
 function render(state) {
   dot.classList.toggle("connected", state.connected);
-  statusText.textContent = state.connected ? (state.settings.serverUrl ? "Подключено к серверу" : "Подключено") : "Отключено";
+  const off = state.settings.enabled === false;
+  enabledToggle.checked = !off;
+  statusText.textContent = off ? "Выключено" : state.connected ? (state.settings.serverUrl ? "Подключено к серверу" : "Подключено") : "Отключено";
   if (!remoteFilled) {
     remoteFilled = true;
     serverUrlInput.value = state.settings.serverUrl || "";
@@ -145,6 +148,11 @@ saveRemoteBtn.addEventListener("click", async () => {
     reconnect: true,
   });
   setTimeout(refresh, 500);
+});
+
+enabledToggle.addEventListener("change", async () => {
+  await browser.runtime.sendMessage({ type: "update_settings", settings: { enabled: enabledToggle.checked } });
+  setTimeout(refresh, 300);
 });
 
 refresh();
